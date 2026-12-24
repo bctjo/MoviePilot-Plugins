@@ -296,8 +296,8 @@ def test_rolling_windows_across_days_and_retention():
         old = row
     assert len(history) == 193 and history[-1][0] - history[0][0] == 2 * DAY
     stats = upload_stats(history, 116 * UNITS["GB"])
-    assert window_text(stats, "hour") == ("+4.00 GB", "")
-    assert window_text(stats, "day") == ("+96.00 GB", "")
+    assert window_text(stats, "hour") == "+4.00 GB"
+    assert window_text(stats, "day") == "+96.00 GB"
     assert stats["eta_seconds"] == 29 * HOUR
     assert eta_text(dict(stats, status="pending")) == "约 1 天 5 小时后"
 

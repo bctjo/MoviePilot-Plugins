@@ -212,7 +212,7 @@ def test_nexus_recent_upload_after_second_success(plugin, monkeypatch, amount, e
     assert f"近 1 小时：{expected_text}" in message and f"近 24 小时：{expected_text}" in message
     assert "较上次：" not in message and not row["stalled"]
     assert row["hour_bytes"] == (expected if expected >= 0 else None)
-    assert ("仅 15 分钟" in message) == (expected >= 0)
+    assert "仅 15 分钟" not in message and "仅 15 分钟" not in repr(plugin.get_page())
 
 
 def test_upgrade_reuses_last_success_and_survives_restart_and_failure(plugin):
@@ -234,7 +234,7 @@ def test_upgrade_reuses_last_success_and_survives_restart_and_failure(plugin):
     page, message = repr(plugin.get_page()), plugin.post_message.call_args.kwargs["text"]
     for output in (page, message):
         assert "近 1 小时" in output and "近 24 小时" in output and "预计完成" in output
-        assert "+2.00 TB" in output and "仅 1 小时" in output and "约 1 小时后" in output
+        assert "+2.00 TB" in output and "仅 1 小时" not in output and "约 1 小时后" in output
         assert "较上次变化" not in output and "检查时间" not in output
     assert "最近检查" in page and page.count("2026-10-27 11:00:00") == 1
     assert "██████░░░░" in message
@@ -644,13 +644,38 @@ def test_vertex_status_and_cookie_without_login(plugin, vertex):
     assert "任务-a · a · 停用" in form and "任务-b · b · 启用" in form
     assert "rss_override" not in form and "单独替换" not in form
     assert "task_1_rss_url" in form and "task_1_vertex_ids" in form
-    assert "Vertex RSS · 2/3 启用" in repr(plugin.get_page())
+    page = repr(plugin.get_page())
+    assert "Vertex RSS" in page and "2/3 启用" in page
     assert "private-session" not in form and "test-password" not in form
     assert vertex.factory.call_args.kwargs["cookies"] == "connect.sid=private-session"
     vertex.client.post_res.assert_not_called()
     plugin._read_user = Mock(return_value=sample(2 * TB))
     plugin.run_check()
     vertex.client.post_res.assert_not_called()
+
+
+def test_rounded_sections_include_headings_and_tables_and_hide_partial_time(plugin, vertex):
+    plugin.init_plugin(dict(DEFAULTS, enabled=True, **VERTEX, **task(), **task(2, uid="78"), **task(3, uid="79")))
+    plugin._read_user = Mock(side_effect=[sample(TB), sample(6 * TB), DataError("未找到"),
+                                         sample(2 * TB), sample(6 * TB), DataError("未找到")])
+    plugin._now = lambda: "2026-10-27 10:00:00"
+    plugin.run_check()
+    plugin._now = lambda: "2026-10-27 10:09:00"
+    plugin.run_check()
+    plugin.run_notify()
+    cards = plugin.get_page()[0]["content"]
+    assert len(cards) == 5
+    for card in cards:
+        assert card["component"] == "VCard" and card["props"]["rounded"] == "lg"
+        assert "overflow-hidden" in card["props"]["class"]
+    for card, title in zip(cards[1:], ("Vertex RSS", "待完成", "已完成", "查询失败")):
+        heading, table = card["content"]
+        assert title in repr(heading) and table["component"] == "VTable"
+    for output in (repr(cards), plugin.post_message.call_args.kwargs["text"]):
+        assert "仅 9 分钟" not in output and "+1.00 TB" in output and "约 27 分钟后" in output
+    groups = [node for node in plugin.get_form()[0][0]["content"] if node["component"] == "VExpansionPanels"]
+    assert len(groups) == 2
+    assert all("border-radius" in g["props"]["style"] and "overflow: hidden" in g["props"]["style"] for g in groups)
 
 
 def test_vertex_profile_failure_then_auto_capture_and_single_selection(plugin, vertex):

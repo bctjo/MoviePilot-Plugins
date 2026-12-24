@@ -372,8 +372,6 @@ def upload_stats(points, remaining):
 
 
 def _duration(seconds):
-    if seconds < 60:
-        return "不足 1 分钟"
     days, rest = divmod(seconds, DAY)
     hours, minutes = divmod(rest // 60, 60)
     if days:
@@ -385,13 +383,7 @@ def _duration(seconds):
 
 def window_text(row, key):
     value = row.get(key + "_bytes")
-    if value is None:
-        return "—", ""
-    span = row[key + "_span"]
-    note = _duration(span) if span < (HOUR if key == "hour" else DAY) else ""
-    if note and span >= 60:
-        note = "仅 " + note
-    return ("+" if value else "") + format_bytes(value), note
+    return ("+" if value else "") + format_bytes(value)
 
 
 def eta_text(row):
@@ -431,8 +423,7 @@ def notification_texts(result, limit=2800):
                     filled = int(row["percent"] // 10)
                     block += "\n" + "█" * filled + "░" * (10 - filled)
                 for key, period in (("hour", "近 1 小时"), ("day", "近 24 小时")):
-                    amount, note = window_text(row, key)
-                    block += f"\n{period}：{amount}" + (f"（{note}）" if note else "")
+                    block += f"\n{period}：{window_text(row, key)}"
                 if status == "pending":
                     block += f"\n预计完成：{eta_text(row)}"
                     if row.get("stalled"):
