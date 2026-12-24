@@ -5,7 +5,7 @@
 | 插件 | 版本 | 用途 |
 | --- | --- | --- |
 | [馒头下级登录提醒](plugins.v3/mteaminvitereminder/README.md) | 0.1.5 | 检查馒头直接下级及手动添加的账号，通过 MP 渠道汇总提醒 |
-| [上传量进度监控](plugins.v3/uploadprogressmonitor/README.md) | 0.2.2 | 自动记录上传起点，定时推送进度，管理 Vertex RSS 并在达标后停用 |
+| [上传量进度监控](plugins.v3/uploadprogressmonitor/README.md) | 0.2.3 | 自动记录上传起点，定时推送进度，管理 Vertex RSS 并在达标后停用 |
 
 ## 安装
 

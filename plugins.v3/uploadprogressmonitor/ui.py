@@ -1,7 +1,9 @@
 """复用宿主 Vuetify JSON 表单，无独立前端依赖或额外 API。"""
+from decimal import Decimal
 import json
+import re
 
-from .core import MAX_TASKS, TASK_UNITS, format_bytes
+from .core import MAX_TASKS, TASK_UNITS, UNITS, format_bytes
 
 
 def node(component, text=None, props=None, content=None):
@@ -48,7 +50,7 @@ def vertex_fields(prefix, options):
     if options:
         link = col(node("VTextField", props={
             "model": prefix + "rss_url", "label": "统一替换并启用 RSS（可选）",
-            "type": "password", "autocomplete": "new-password", "placeholder": "粘贴完整 RSS 链接",
+            "type": "text", "autocomplete": "off", "spellcheck": False, "placeholder": "粘贴完整 RSS 链接",
             "hint": "保存后用此链接替换所有已选任务的订阅地址并启用。留空仅绑定。",
             "persistent-hint": True,
         }), 12)
@@ -57,7 +59,26 @@ def vertex_fields(prefix, options):
     return fields
 
 
-def config_form(sites, error=None, options=()):
+def initial_field(prefix, config):
+    """只缩短已回填的长小数，原始模型保留精确值，手动输入不受格式化影响。"""
+    key = prefix + "initial"
+    raw = config.get(key)
+    props = {"label": "初始上传量", "placeholder": "留空自动读取", "type": "number", "min": 0, "step": "any"}
+    if (isinstance(raw, str) and config.get(key + "_unit") == "TB"
+            and re.fullmatch(r"[0-9]{1,8}\.[0-9]{4,40}", raw)
+            and UNITS["TB"] % Decimal(raw).as_integer_ratio()[1] == 0):
+        amount = Decimal(raw)
+        places = max(3, 2 - amount.adjusted()) if amount else 3
+        short = f"{amount:.{places}f}".rstrip("0").rstrip(".")
+        props["modelValue"] = "{{ " + f"model.{key} === '{raw}' ? '{short}' : model.{key}" + " }}"
+        props["onUpdate:modelValue"] = f"value => {{ model.{key} = value }}"
+        props["hint"] = "仅简化显示，按原始精度计算"
+    else:
+        props["model"] = key
+    return col(node("VTextField", props=props), 4, 8)
+
+
+def config_form(sites, error=None, options=(), config=None):
     """所有任务单独绑定站点；增删事件只改变当前表单模型。"""
     switches = [col(node("VSwitch", props={"model": key, "label": title, "color": "primary", "hide-details": True}), 4)
                 for key, title in (("enabled", "启用插件"), ("notify", "定时推送进度"), ("onlyonce", "立即检查一次"))]
@@ -68,7 +89,7 @@ def config_form(sites, error=None, options=()):
             col(node("VTextField", props={"model": prefix + "label", "label": "客户备注", "placeholder": "可选", "maxlength": 80}), 4),
             col(node("VTextField", props={"model": prefix + "uid", "label": "UID", "required": True, "inputmode": "numeric"}), 4),
             col(node("VSelect", props={"model": prefix + "site_id", "label": "绑定站点", "required": True, "items": sites, "clearable": True}), 4),
-            col(node("VTextField", props={"model": prefix + "initial", "label": "初始上传量", "placeholder": "留空自动读取", "type": "number", "min": 0, "step": "any"}), 4, 8),
+            initial_field(prefix, config or {}),
             col(node("VSelect", props={"model": prefix + "initial_unit", "label": "单位", "items": list(TASK_UNITS)}), 2, 4),
             col(node("VTextField", props={"model": prefix + "total", "label": "任务总量", "required": True, "type": "number", "min": 0, "step": "any"}), 4, 8),
             col(node("VSelect", props={"model": prefix + "total_unit", "label": "单位", "items": list(TASK_UNITS)}), 2, 4),
@@ -106,7 +127,7 @@ def config_form(sites, error=None, options=()):
                         col(node("VTextField", props={"model": "vertex_username", "label": "用户名", "autocomplete": "off"})),
                         col(node("VTextField", props={"model": "vertex_password", "label": "密码", "type": "password", "autocomplete": "new-password"})),
                         col(node("VTextField", props={"model": "vertex_cookie", "label": "会话 Cookie（可选，优先使用）",
-                                 "type": "password", "autocomplete": "new-password", "placeholder": "connect.sid=…"}), 12),
+                                 "type": "text", "autocomplete": "off", "spellcheck": False, "placeholder": "connect.sid=…"}), 12),
                     ]),
                     node("div", "首次连接请先保存并重新打开配置，再到各监控任务中勾选 RSS。启用两步验证时请使用 Cookie。",
                          {"class": "text-caption text-medium-emphasis"}),

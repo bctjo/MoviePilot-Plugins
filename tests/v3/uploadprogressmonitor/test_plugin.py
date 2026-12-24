@@ -806,3 +806,68 @@ def test_push_waits_for_complete_check_and_does_not_repeat_vertex(plugin, vertex
     assert len(vertex.writes()) == 1 and not vertex.records["b"]["enable"]
     assert plugin._read_user.call_count == plugin.post_message.call_count == 1
     assert "已停用" in plugin.post_message.call_args.kwargs["text"]
+
+
+def test_vertex_list_prefetch_shared_by_pages_expires_and_never_caches_credentials(plugin, vertex, monkeypatch):
+    clock = Mock(return_value=100)
+    monkeypatch.setattr(module, "monotonic", clock)
+    plugin.init_plugin(dict(DEFAULTS, enabled=True, **VERTEX, **task(vertex_ids=["a"])))
+    job = module.scheduler_sdk.add_plugin_once_job.call_args.args
+    assert job[1] == "vertex_list"
+    job[2]()
+    options, _ = plugin._vertex_options()
+    options[0]["note"] = "temporary"
+    plugin.get_form()
+    plugin.get_page()
+    assert vertex.client.get_res.call_count == 1
+    assert vertex.client.post_res.call_count == 1
+    assert not any(secret in repr(plugin._vertex_cache) for secret in
+                   ("temporary", "private-old", "test-password", "secret-cookie"))
+    clock.return_value += 60
+    vertex.records["a"]["enable"] = True
+    assert "任务-a · a · 启用" in repr(plugin.get_form())
+    assert vertex.client.get_res.call_count == 2
+    plugin.init_plugin(dict(DEFAULTS, enabled=True, **VERTEX, **task(vertex_ids=["a"])))
+    plugin.get_page()
+    assert vertex.client.get_res.call_count == 3
+
+
+def test_vertex_writes_bypass_and_invalidate_display_cache(plugin, vertex):
+    plugin.init_plugin(dict(DEFAULTS, enabled=True, **VERTEX, **task(vertex_ids=["a"])))
+    assert "任务-a · a · 停用" in repr(plugin.get_form())
+    vertex.records["a"]["enable"] = True
+    vertex.records["a"]["unknown"] = {"latest": True}
+    plugin._read_user = Mock(return_value=sample(5 * TB))
+    plugin.run_check()
+    assert vertex.writes()[0]["unknown"] == {"latest": True}
+    assert not vertex.records["a"]["enable"]
+    assert plugin._vertex_cache is None
+
+
+def test_vertex_error_is_not_cached(plugin, vertex):
+    plugin.init_plugin(dict(DEFAULTS, **VERTEX))
+    read = vertex.client.get_res.side_effect
+    vertex.client.get_res.side_effect = OSError("private-old")
+    assert "Vertex 请求失败" in repr(plugin.get_page())
+    vertex.client.get_res.side_effect = read
+    assert "任务-a · a · 停用" in repr(plugin.get_form())
+
+
+def test_short_initial_display_and_plaintext_vertex_fields(plugin, vertex):
+    def fields(node):
+        yield node.get("props", {})
+        for child in node.get("content", []):
+            yield from fields(child)
+
+    plugin.init_plugin(dict(DEFAULTS, enabled=True, **VERTEX, **task(initial="", vertex_ids=["a"])))
+    start = 7 * TB + 123456789
+    plugin._read_user = Mock(return_value=sample(start))
+    plugin.run_check()
+    saved = plugin.update_config.call_args.args[0]
+    form = list(fields(plugin.get_form()[0][0]))
+    initial = next(f for f in form if f.get("label") == "初始上传量")
+    assert "'7'" in initial["modelValue"] and "onUpdate:modelValue" in initial
+    assert module.parse_tasks(saved)[0]["initial_bytes"] == start
+    assert module.parse_tasks(saved)[0]["target_bytes"] == start + 5 * TB
+    for key, kind in (("task_1_rss_url", "text"), ("vertex_cookie", "text"), ("vertex_password", "password")):
+        assert next(f["type"] for f in form if f.get("model") == key) == kind

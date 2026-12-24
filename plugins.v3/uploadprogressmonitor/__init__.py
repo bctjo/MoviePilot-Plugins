@@ -25,6 +25,7 @@ from .vertex import Vertex, prepare_changes
 DEFAULTS = {"enabled": False, "notify": True, "onlyonce": False, "check_cron": "*/15 * * * *", "notify_cron": "0 * * * *",
             "vertex_url": "", "vertex_username": "", "vertex_password": "", "vertex_cookie": "",
             **task_defaults()}
+VERTEX_CACHE_SECONDS = 60
 REQUEST_INTERVAL = 2
 RETRY_DELAYS = (5, 10)
 RETRYABLE_HTTP = {408, 429, 500, 502, 503, 504}
@@ -69,7 +70,7 @@ class UploadProgressMonitor(_PluginBase):
     plugin_name = "上传量进度监控"
     plugin_desc = "监控上传量，管理 Vertex RSS，达标后自动停用关联任务。"
     plugin_icon = "https://raw.githubusercontent.com/bctjo/MoviePilot-Plugins/main/plugins.v3/uploadprogressmonitor/icon.png"
-    plugin_version = "0.2.2"
+    plugin_version = "0.2.3"
     plugin_author = "bctjo"
     author_url = "https://github.com/bctjo"
     plugin_config_prefix = "uploadprogressmonitor_"
@@ -81,6 +82,7 @@ class UploadProgressMonitor(_PluginBase):
         self._lock, self._stop = Lock(), Event()
         self._config, self._tasks = deepcopy(DEFAULTS), []
         self._config_lock, self._changes = RLock(), {}
+        self._invalidate_vertex_cache()
         self._config_error = self._notice = None
 
     def init_plugin(self, config=None):
@@ -122,6 +124,7 @@ class UploadProgressMonitor(_PluginBase):
                 changes = {}
                 self._config_error = "一次性配置清理失败，未执行，请重新保存"
         self._config, self._tasks, self._changes = current, tasks, changes
+        self._invalidate_vertex_cache()
         if not self.get_state():
             self._stop.set()
         elif self._stop.is_set():
@@ -137,6 +140,13 @@ class UploadProgressMonitor(_PluginBase):
             if not added:
                 self._notice = "立即检查未能加入宿主调度器，请稍后重试"
                 logger.warning("上传量进度监控：" + self._notice)
+        elif self.get_state() and current["vertex_url"]:
+            # 提前读取展示字段。调度器不可用时仍可在首次打开界面时获取。
+            try:
+                scheduler_sdk.add_plugin_once_job(self.__class__.__name__, "vertex_list", self._warm_vertex,
+                                                  "读取 Vertex 任务列表", delay_seconds=1)
+            except Exception as error:
+                logger.warning(f"上传量进度监控：Vertex 列表预读未调度（{type(error).__name__}）")
         logger.info(f"上传量进度监控：配置已保存，启用={self.get_state()}，任务={len(tasks)}，推送={bool(current['notify'])}")
         if self._config_error:
             logger.warning("上传量进度监控：" + self._config_error)
@@ -175,6 +185,7 @@ class UploadProgressMonitor(_PluginBase):
         """宿主正在停止时，清理失败也不阻止插件记录停止信号。"""
         try:
             scheduler_sdk.remove_plugin_once_job(self.__class__.__name__, "check_once")
+            scheduler_sdk.remove_plugin_once_job(self.__class__.__name__, "vertex_list")
         except Exception as error:
             logger.warning(f"上传量进度监控：一次性任务清理异常（{type(error).__name__}）")
 
@@ -379,6 +390,11 @@ class UploadProgressMonitor(_PluginBase):
             row["vertex"].append(f"联动失败：{error}")
         except Exception:
             row["vertex"].append("联动失败，请检查 Vertex 连接和任务配置")
+        finally:
+            # 不论写入结果是否确认，下一次打开页面都重新核对远端。
+            with self._config_lock:
+                if config is self._config:
+                    self._invalidate_vertex_cache()
         logger.info("上传量进度监控：Vertex " + "，".join(row["vertex"]))
 
     def _scan(self, result, tasks, stop, config):
@@ -435,16 +451,41 @@ class UploadProgressMonitor(_PluginBase):
             state_label = {"pending": "待完成", "completed": "已完成", "error": "查询失败"}[row["status"]]
             self._persist(result, f"已检查 {index}/{len(tasks)}：{row['site_name']}，UID {task['uid']}，{state_label}")
 
+    def _invalidate_vertex_cache(self):
+        """替换读锁，使配置变更前发出的慢请求无法重新填入旧缓存。"""
+        self._vertex_cache = None
+        self._vertex_read_lock = Lock()
+
+    def _warm_vertex(self):
+        if self.get_state() and not self._stop.is_set():
+            self._vertex_options()
+
     def _vertex_options(self):
-        if not self._config.get("vertex_url"):
+        """两个页面只缓存非敏感列表字段，远程读写不占用配置锁。"""
+        with self._config_lock:
+            config, read_lock = self._config, self._vertex_read_lock
+        if not config.get("vertex_url"):
             return [], None
-        try:
-            with Vertex(self._config) as vertex:
-                return vertex.options(), None
-        except DataError as error:
-            return [], str(error)
-        except Exception:
-            return [], "无法读取 Vertex RSS 任务，请检查连接配置"
+        with read_lock:
+            if read_lock is not self._vertex_read_lock:
+                return [], "Vertex 状态已变更，请重新打开页面"
+            cached = self._vertex_cache
+            if cached and monotonic() < cached[0]:
+                return deepcopy(cached[1]), None
+            started = monotonic()
+            try:
+                with Vertex(config) as vertex:
+                    options = vertex.options()
+            except DataError as error:
+                return [], str(error)
+            except Exception:
+                return [], "无法读取 Vertex RSS 任务，请检查连接配置"
+            with self._config_lock:
+                if read_lock is not self._vertex_read_lock:
+                    return [], "Vertex 状态已变更，请重新打开页面"
+                self._vertex_cache = monotonic() + VERTEX_CACHE_SECONDS, deepcopy(options)
+            logger.info(f"上传量进度监控：已读取 {len(options)} 条 Vertex RSS，耗时 {monotonic() - started:.2f} 秒")
+            return options, None
 
     def get_form(self):
         sites = []
@@ -455,7 +496,7 @@ class UploadProgressMonitor(_PluginBase):
         options, warning = self._vertex_options()
         defaults = deepcopy(DEFAULTS)
         defaults["notify_cron"] = self._config["notify_cron"]
-        return config_form(sites, self._config_error or self._notice or warning, options), defaults
+        return config_form(sites, self._config_error or self._notice or warning, options, self._config), defaults
 
     def get_page(self):
         options, warning = self._vertex_options()
