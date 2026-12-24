@@ -25,7 +25,14 @@ def vertex_fields(prefix, options):
     feeds = json.dumps({item["value"]: item.get("feed") for item in options})
     items = [{"title": f"{item['title']} · {item['value']} · {'启用' if item['enabled'] else '停用'}",
               "value": item["value"]} for item in options]
-    selection = col(node("VSelect", props={"model": ids, "items": items, "multiple": True,
+    # Vuetify 按 modelValue 的顺序显示标签。仅调整展示顺序，保留暂时读不到的 ID。
+    order = json.dumps([item["value"] for item in options])
+    selected_ids = "{{ " + f"""(() => {{
+        const order = {order};
+        const selected = model.{ids} || [];
+        return order.filter(id => selected.includes(id)).concat(selected.filter(id => !order.includes(id)));
+    }})()""" + " }}"
+    selection = col(node("VSelect", props={"modelValue": selected_ids, "items": items, "multiple": True,
                     "onUpdate:modelValue": f"""values => {{
                         const selected = values || [];
                         const feeds = {feeds};
