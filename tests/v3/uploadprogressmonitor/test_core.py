@@ -3,7 +3,8 @@ import pytest
 
 from app.plugins.uploadprogressmonitor import DEFAULTS
 from app.plugins.uploadprogressmonitor.core import (DataError, UNITS, format_bytes, notification_texts,
-    parse_mteam_profile, parse_nexus_profile, parse_tasks, progress, amount_bytes)
+    parse_mteam_profile, parse_nexus_profile, parse_tasks, progress, amount_bytes,
+    DAY, HOUR, eta_text, record_upload, upload_stats, window_text)
 
 TB = UNITS["TB"]
 
@@ -281,6 +282,52 @@ def test_exact_api_counter_still_requires_reaching_target_byte():
     reached = progress({"uploaded_bytes": 5 * TB}, 0, 5 * TB)
     assert below["status"] == "pending" and below["remaining_bytes"] == 1
     assert reached["status"] == "completed" and reached["remaining_bytes"] == 0
+
+
+def test_rolling_windows_across_days_and_retention():
+    from datetime import datetime, timedelta
+
+    start = datetime(2026, 10, 26, 12)
+    history, old = [], {}
+    for n in range(201):
+        row = {"checked_at": (start + timedelta(minutes=15 * n)).isoformat(" "),
+               "uploaded_bytes": TB + n * UNITS["GB"]}
+        history = record_upload(row, old, history)
+        old = row
+    assert len(history) == 193 and history[-1][0] - history[0][0] == 2 * DAY
+    stats = upload_stats(history, 116 * UNITS["GB"])
+    assert window_text(stats, "hour") == ("+4.00 GB", "")
+    assert window_text(stats, "day") == ("+96.00 GB", "")
+    assert stats["eta_seconds"] == 29 * HOUR
+    assert eta_text(dict(stats, status="pending")) == "约 1 天 5 小时后"
+
+
+def test_rolling_rate_uses_elapsed_time_and_interpolates_timing_drift():
+    base = 2 ** 60
+    points = [[0, base], [900, base + 90], [3600, base + 270], [3900, base + 390]]
+    stats = upload_stats(points, 780)
+    assert stats["hour_bytes"] == 360 and stats["hour_span"] == HOUR
+    assert stats["day_bytes"] == 390 and stats["day_span"] == 3900
+    assert stats["eta_seconds"] == 7800
+
+
+def test_no_guessed_hour_or_stall_across_long_outage():
+    stats = upload_stats([[0, 200], [HOUR * 3, 200]], 100)
+    assert stats["hour_bytes"] is None and not stats["stalled"]
+    assert stats["day_bytes"] == 0 and stats["eta_seconds"] is None
+    stats = upload_stats([[0, 100], [HOUR * 3, 200], [HOUR * 3 + 900, 250]], 100)
+    assert stats["hour_bytes"] == 50 and stats["hour_span"] == 900 and stats["day_bytes"] == 150
+
+
+def test_corrupt_or_duplicate_history_and_rollback():
+    old = {"checked_at": "2026-10-27 10:00:00", "uploaded_bytes": 100}
+    previous = record_upload(old, {}, [])
+    now = {"checked_at": "2026-10-27 10:15:00", "uploaded_bytes": 500}
+    points = record_upload(now, old, [None, ["bad", 0], *previous])
+    assert points[:-1] == previous and upload_stats(points, 100)["hour_bytes"] == 400
+    assert record_upload(now, now, points) == points
+    assert len(record_upload(dict(now, uploaded_bytes=50), old, previous)) == 1
+    assert len(record_upload(now, dict(old, checked_at="bad"), previous)) == 1
 
 
 def test_task_notification_shows_initial_total_and_completed_volume():

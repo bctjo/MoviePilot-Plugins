@@ -3,7 +3,7 @@ from decimal import Decimal
 import json
 import re
 
-from .core import MAX_TASKS, TASK_UNITS, UNITS, format_bytes
+from .core import MAX_TASKS, TASK_UNITS, UNITS, eta_text, format_bytes, window_text
 
 
 def node(component, text=None, props=None, content=None):
@@ -149,6 +149,18 @@ def config_form(sites, error=None, options=(), config=None):
     return [node("VForm", props={"class": "pa-2"}, content=content)]
 
 
+def _window_cell(row, key):
+    amount, note = window_text(row, key)
+    stalled = key == "hour" and row.get("stalled")
+    color = "text-error" if stalled else "text-success" if row.get(key + "_bytes") else ""
+    lines = [node("div", amount, {"class": color})]
+    if stalled:
+        lines.append(node("div", "1 小时无增长", {"class": "text-caption text-error font-weight-medium"}))
+    elif note:
+        lines.append(node("div", note, {"class": "text-caption text-medium-emphasis"}))
+    return node("td", props={"class": "text-no-wrap"}, content=lines)
+
+
 def details_page(result, error=None, options=(), tasks=()):
     """按待完成、已完成和查询失败分组展示，陈旧结果明确标注。"""
     rows = result.get("rows", [])
@@ -211,10 +223,10 @@ def details_page(result, error=None, options=(), tasks=()):
             if key == "error":
                 current = [node("div", row["error"], {"class": "text-error text-body-2"})]
                 if row.get("last_uploaded_bytes") is not None:
-                    current.append(node("div", f"上次成功：{format_bytes(row['last_uploaded_bytes'])}（{row['last_success_at']}）", {"class": "text-caption text-medium-emphasis"}))
+                    current.append(node("div", f"上次成功：{format_bytes(row['last_uploaded_bytes'])}", {"class": "text-caption text-medium-emphasis"}))
                 progress_cell = [node("span", "—")]
             else:
-                current = [node("div", format_bytes(row["uploaded_bytes"]))]
+                current = [node("div", format_bytes(row["uploaded_bytes"]), {"class": "text-no-wrap"})]
                 progress_cell = [node("div", f"{row['percent']}%", {"class": "text-body-2 mb-1"}),
                                  node("VProgressLinear", props={"model-value": row["percent"], "height": 5, "rounded": True, "color": section_color}),
                                  node("div", f"剩余 {format_bytes(row['remaining_bytes'])}" if key == "pending" else f"发现达标：{row.get('completed_at') or '—'}",
@@ -224,20 +236,22 @@ def details_page(result, error=None, options=(), tasks=()):
             for message in row.get("vertex", []):
                 progress_cell.append(node("div", "Vertex · " + message,
                                      {"class": "text-caption " + ("text-error" if "失败" in message else "text-medium-emphasis")}))
-            delta = row.get("delta_bytes")
             cells = [node("td", props={"class": "py-3"}, content=account), node("td", row["site_name"]),
-                     node("td", content=current), node("td", format_bytes(row["target_bytes"])),
-                     node("td", props={"style": "min-width: 180px"}, content=progress_cell),
-                     node("td", ("+" if delta is not None and delta >= 0 else "") + format_bytes(delta)),
-                     node("td", row.get("checked_at", "—"))]
+                     node("td", content=current), node("td", format_bytes(row["target_bytes"]), {"class": "text-no-wrap"}),
+                     node("td", props={"style": "min-width: 145px"}, content=progress_cell),
+                     _window_cell(row, "hour"), _window_cell(row, "day"),
+                     node("td", eta_text(row), {"style": "min-width: 108px"})]
+            for cell in cells:
+                props = cell.setdefault("props", {})
+                props["class"] = ("px-2 " + props.get("class", "")).strip()
             table_rows.append(node("tr", content=cells))
         content.append(node("div", props={"class": "mb-6"}, content=[
             node("div", props={"class": "d-flex align-center ga-2 mb-3"}, content=[
                 node("div", title, {"class": "text-subtitle-1 font-weight-bold"}),
                 node("VChip", len(matching), {"size": "small", "color": section_color, "variant": "tonal"}),
             ]),
-            node("div", props={"class": "overflow-x-auto"}, content=[node("VTable", props={"hover": True, "style": "min-width: 1000px"}, content=[
-                node("thead", content=[node("tr", content=[node("th", title, {"class": "text-start"}) for title in ("监控用户", "绑定站点", "当前上传量", "目标上传量", "进度", "较上次变化", "检查时间")])]),
+            node("div", props={"class": "overflow-x-auto"}, content=[node("VTable", props={"hover": True, "density": "compact"}, content=[
+                node("thead", content=[node("tr", content=[node("th", title, {"class": "text-start text-no-wrap px-2"}) for title in ("监控用户", "绑定站点", "当前上传量", "目标上传量", "进度", "近 1 小时", "近 24 小时", "预计完成")])]),
                 node("tbody", content=table_rows),
             ])]),
         ]))

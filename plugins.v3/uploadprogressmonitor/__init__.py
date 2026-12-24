@@ -18,7 +18,7 @@ from app.db.oper.site import SiteOper
 from app.schemas.types import MessageType
 
 from .core import (TZ, DataError, initial_tb, label, notification_texts, parse_mteam_profile,
-                   parse_nexus_profile, parse_tasks, progress, task_defaults)
+                   parse_nexus_profile, parse_tasks, progress, record_upload, task_defaults, upload_stats)
 from .ui import config_form, details_page
 from .vertex import Vertex, prepare_changes
 
@@ -70,7 +70,7 @@ class UploadProgressMonitor(_PluginBase):
     plugin_name = "上传量进度监控"
     plugin_desc = "监控上传量，管理 Vertex RSS，达标后自动停用关联任务。"
     plugin_icon = "https://raw.githubusercontent.com/bctjo/MoviePilot-Plugins/main/plugins.v3/uploadprogressmonitor/icon.png"
-    plugin_version = "0.2.3"
+    plugin_version = "0.3.0"
     plugin_author = "bctjo"
     author_url = "https://github.com/bctjo"
     plugin_config_prefix = "uploadprogressmonitor_"
@@ -404,9 +404,13 @@ class UploadProgressMonitor(_PluginBase):
         if not isinstance(previous, dict):
             previous = {}
         states = {task["key"]: previous[task["key"]] for task in tasks if task["key"] in previous}
+        history = self.get_data("upload_history")
+        if not isinstance(history, dict):
+            history = {}
+        history = {key: history[key] for key in states if key in history}
         for index, task in enumerate(tasks, 1):
             if stop.is_set() or (index > 1 and stop.wait(REQUEST_INTERVAL)):
-                return
+                break
             site = sites.get(str(task["site_id"]))
             old = previous.get(task["key"], {})
             if not isinstance(old, dict):
@@ -428,6 +432,9 @@ class UploadProgressMonitor(_PluginBase):
                     if row["delta_bytes"] < 0:
                         row["warning"] = "累计上传量较上次下降，请核实站点统计"
                 same_goal = (old.get("initial_bytes") == task["initial_bytes"] and old.get("total_bytes") == task["total_bytes"])
+                points = record_upload(row, old if same_goal else {}, history.get(task["key"]))
+                history[task["key"]] = points
+                row.update(upload_stats(points, row["remaining_bytes"]))
                 row["completed_at"] = ((old.get("completed_at") if same_goal else None)
                                        or self._now()) if row["status"] == "completed" else None
                 states[task["key"]] = {key: row.get(key) for key in ("username", "uploaded_bytes", "initial_bytes", "total_bytes", "completed_at")}
@@ -437,7 +444,7 @@ class UploadProgressMonitor(_PluginBase):
                     state["vertex_done"] = [i for i in old.get("vertex_done", []) if i in task["vertex_ids"]]
                 self._sync_vertex(row, state, config, stop)
             except _CheckStopped:
-                return
+                break
             except DataError as error:
                 row["status"] = "error"
                 row["error"] = str(error)
@@ -450,6 +457,8 @@ class UploadProgressMonitor(_PluginBase):
             self.save_data("last_success", states)
             state_label = {"pending": "待完成", "completed": "已完成", "error": "查询失败"}[row["status"]]
             self._persist(result, f"已检查 {index}/{len(tasks)}：{row['site_name']}，UID {task['uid']}，{state_label}")
+        # 较大的历史记录每轮只写一次，不放入详情或通知快照。
+        self.save_data("upload_history", history)
 
     def _invalidate_vertex_cache(self):
         """替换读锁，使配置变更前发出的慢请求无法重新填入旧缓存。"""

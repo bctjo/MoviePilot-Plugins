@@ -185,9 +185,9 @@ def test_notification_submission_status_is_hidden(plugin):
 
 
 @pytest.mark.parametrize("amount,expected_text", [
-    ("5.020", "+10.24 GB"), ("5.010", "+0.00 B"), ("5.000", "-10.24 GB"),
+    ("5.020", "+10.24 GB"), ("5.010", "0.00 B"), ("5.000", "—"),
 ])
-def test_nexus_displayed_upload_has_delta_after_second_success(plugin, monkeypatch, amount, expected_text):
+def test_nexus_recent_upload_after_second_success(plugin, monkeypatch, amount, expected_text):
     def response(value):
         body = (f'<h1><a href="userdetails.php?id=77">sample</a></h1>'
                 f'<table><tr><td>上传量</td><td>{value} TB</td></tr></table>')
@@ -196,8 +196,10 @@ def test_nexus_displayed_upload_has_delta_after_second_success(plugin, monkeypat
     client.get_res.side_effect = [response("5.010"), response(amount)]
     monkeypatch.setattr(module, "RequestUtils", Mock(return_value=client))
     plugin.init_plugin(dict(DEFAULTS, enabled=True, **task(site_id="20", total="10")))
+    plugin._now = lambda: "2026-10-27 10:00:00"
     plugin.run_check()
     assert plugin.get_data("last_result")["rows"][0].get("delta_bytes") is None
+    plugin._now = lambda: "2026-10-27 10:15:00"
     plugin.run_check()
     plugin.run_notify()
     row = plugin.get_data("last_result")["rows"][0]
@@ -206,7 +208,65 @@ def test_nexus_displayed_upload_has_delta_after_second_success(plugin, monkeypat
     assert row["delta_bytes"] == expected
     assert bool(row.get("warning")) == (expected < 0)
     assert expected_text in repr(plugin.get_page())
-    assert f"较上次：{expected_text}" in plugin.post_message.call_args.kwargs["text"]
+    message = plugin.post_message.call_args.kwargs["text"]
+    assert f"近 1 小时：{expected_text}" in message and f"近 24 小时：{expected_text}" in message
+    assert "较上次：" not in message and not row["stalled"]
+    assert row["hour_bytes"] == (expected if expected >= 0 else None)
+    assert ("仅 15 分钟" in message) == (expected >= 0)
+
+
+def test_upgrade_reuses_last_success_and_survives_restart_and_failure(plugin):
+    old = dict(sample(TB), checked_at="2026-10-27 10:00:00", initial_bytes=0, total_bytes=5 * TB)
+    plugin.save_data("last_success", {"10:77": old})
+    plugin._read_user = Mock(side_effect=[sample(2 * TB), DataError("限流"), sample(3 * TB)])
+    plugin._now = lambda: "2026-10-27 10:30:00"
+    plugin.run_check()
+    first = plugin.get_data("last_result")["rows"][0]
+    assert first["hour_bytes"] == TB and first["eta_seconds"] == 5400
+    plugin.init_plugin(dict(DEFAULTS, enabled=True, **task()))
+    plugin._now = lambda: "2026-10-27 10:45:00"
+    plugin.run_check()
+    assert len(plugin.get_data("upload_history")["10:77"]) == 2
+    plugin._now = lambda: "2026-10-27 11:00:00"
+    plugin.run_check()
+    plugin.run_notify()
+    assert plugin._read_user.call_count == 3
+    page, message = repr(plugin.get_page()), plugin.post_message.call_args.kwargs["text"]
+    for output in (page, message):
+        assert "近 1 小时" in output and "近 24 小时" in output and "预计完成" in output
+        assert "+2.00 TB" in output and "仅 1 小时" in output and "约 1 小时后" in output
+        assert "较上次变化" not in output and "检查时间" not in output
+    assert "最近检查" in page and page.count("2026-10-27 11:00:00") == 1
+    assert "██████░░░░" in message
+    assert len(plugin.get_data("upload_history")["10:77"]) == 3
+
+
+def test_stall_only_for_pending_after_full_hour_and_recovers(plugin):
+    plugin.init_plugin(dict(DEFAULTS, enabled=True, **task(), **task(2, uid="78")))
+    plugin._read_user = Mock(side_effect=[sample(TB), sample(6 * TB)] * 3 + [sample(2 * TB), sample(6 * TB)])
+    for time, stalled in [("10:00:00", False), ("10:59:59", False), ("11:00:00", True), ("11:15:00", False)]:
+        plugin._now = lambda: "2026-10-27 " + time
+        plugin.run_check()
+        plugin.run_notify()
+        rows = plugin.get_data("last_result")["rows"]
+        assert rows[0]["stalled"] is stalled and not rows[1]["stalled"]
+        assert rows[1]["eta_seconds"] is None
+        page = repr(plugin.get_page())
+        assert ("1 小时无增长" in page and "text-error" in page) is stalled
+        assert plugin.post_message.call_args.kwargs["text"].count("1 小时无增长") == int(stalled)
+    assert plugin.post_message.call_count == 4
+
+
+def test_changed_task_does_not_inherit_rate_or_stall(plugin):
+    plugin._read_user = Mock(return_value=sample(2 * TB))
+    plugin._now = lambda: "2026-10-27 10:00:00"
+    plugin.run_check()
+    plugin.init_plugin(dict(DEFAULTS, enabled=True, **task(initial="1", total="4")))
+    plugin._now = lambda: "2026-10-27 11:00:00"
+    plugin.run_check()
+    row = plugin.get_data("last_result")["rows"][0]
+    assert not row["stalled"] and row["hour_bytes"] is row["day_bytes"] is row["eta_seconds"] is None
+    assert len(plugin.get_data("upload_history")["10:77"]) == 1
 
 
 def test_nexus_failed_round_keeps_last_success_for_next_delta(plugin):

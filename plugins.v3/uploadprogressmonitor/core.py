@@ -1,5 +1,6 @@
 """上传量任务、字节换算、站点资料解析及通知排版，不访问网络。"""
 from dataclasses import dataclass, field
+from datetime import datetime
 from decimal import Decimal, DecimalException, ROUND_CEILING, localcontext
 from html.parser import HTMLParser
 import re
@@ -7,6 +8,8 @@ from urllib.parse import parse_qs, urlparse
 from zoneinfo import ZoneInfo
 
 TZ = ZoneInfo("Asia/Shanghai")
+HOUR = 3600
+DAY = 24 * HOUR
 MAX_TASKS = 100
 UNITS = {name: 1024 ** power for power, name in enumerate(("B", "KB", "MB", "GB", "TB", "PB", "EB"))}
 TASK_UNITS = ("GB", "TB", "PB")
@@ -315,6 +318,94 @@ def progress(sample, initial, total, goal=None):
             "remaining_bytes": max(0, goal - uploaded)}
 
 
+def _timestamp(value):
+    return int(datetime.fromisoformat(value).replace(tzinfo=TZ).timestamp())
+
+
+def record_upload(row, old, history):
+    """仅记录同一目标下的成功采样。升级或上轮中断时，以上次成功值衔接。"""
+    now, uploaded = _timestamp(row["checked_at"]), row["uploaded_bytes"]
+    try:
+        last = [_timestamp(old["checked_at"]), old["uploaded_bytes"]]
+    except (KeyError, TypeError, ValueError, OverflowError):
+        return [[now, uploaded]]
+    if not (now - 2 * DAY <= last[0] <= now and type(last[1]) is int and 0 <= last[1] <= uploaded):
+        return [[now, uploaded]]
+    if not isinstance(history, list) or not history or history[-1] != last:
+        history = [last]
+    points = []
+    for point in history:
+        if not (isinstance(point, list) and len(point) == 2 and all(type(v) is int for v in point)):
+            continue
+        t, value = point
+        if now - 2 * DAY <= t < now and 0 <= value <= last[1]:
+            if not points or (t > points[-1][0] and value >= points[-1][1]):
+                points.append(point)
+    points.append([now, uploaded])
+    return points
+
+
+def _window(points, seconds):
+    """按实际采样时间计算。边界落在相邻样本之间时插值，长时间断档不外推。"""
+    now, uploaded = points[-1]
+    cutoff = now - seconds
+    start, baseline = points[0]
+    for t, value in points:
+        if t >= cutoff:
+            if t == cutoff or start >= cutoff or t - start > HOUR + 60:
+                start, baseline = t, value
+            else:
+                baseline += (value - baseline) * (cutoff - start) // (t - start)
+                start = cutoff
+            break
+        start, baseline = t, value
+    elapsed = now - start
+    return (uploaded - baseline if elapsed else None), elapsed
+
+
+def upload_stats(points, remaining):
+    hour, hour_span = _window(points, HOUR)
+    day, day_span = _window(points, DAY)
+    eta = (remaining * day_span + day - 1) // day if remaining and day else None
+    return {"hour_bytes": hour, "hour_span": hour_span, "day_bytes": day, "day_span": day_span,
+            "eta_seconds": eta, "stalled": bool(remaining and hour == 0 and hour_span == HOUR)}
+
+
+def _duration(seconds):
+    if seconds < 60:
+        return "不足 1 分钟"
+    days, rest = divmod(seconds, DAY)
+    hours, minutes = divmod(rest // 60, 60)
+    if days:
+        return f"{days} 天" + (f" {hours} 小时" if hours else "")
+    if hours:
+        return f"{hours} 小时" + (f" {minutes} 分钟" if minutes else "")
+    return f"{minutes} 分钟"
+
+
+def window_text(row, key):
+    value = row.get(key + "_bytes")
+    if value is None:
+        return "—", ""
+    span = row[key + "_span"]
+    note = _duration(span) if span < (HOUR if key == "hour" else DAY) else ""
+    if note and span >= 60:
+        note = "仅 " + note
+    return ("+" if value else "") + format_bytes(value), note
+
+
+def eta_text(row):
+    if row["status"] == "completed":
+        return "已完成"
+    seconds = row.get("eta_seconds")
+    if not seconds:
+        return "—"
+    if seconds < 60:
+        return "1 分钟内"
+    unit = HOUR if seconds >= DAY else 60
+    return "约 " + _duration((seconds + unit // 2) // unit * unit) + "后"
+
+
 def notification_texts(result, limit=2800):
     """每轮完整汇总三个分组，按段落分批，不截断后续任务。"""
     rows = result["rows"]
@@ -337,8 +428,15 @@ def notification_texts(result, limit=2800):
                           f"\n本次已完成：{format_bytes(row['task_uploaded_bytes'])}")
                 if status == "pending":
                     block += f"\n进度：{row['percent']}% · 剩余：{format_bytes(row['remaining_bytes'])}"
-                if row.get("delta_bytes") is not None:
-                    block += f"\n较上次：{'+' if row['delta_bytes'] >= 0 else ''}{format_bytes(row['delta_bytes'])}"
+                    filled = int(row["percent"] // 10)
+                    block += "\n" + "█" * filled + "░" * (10 - filled)
+                for key, period in (("hour", "近 1 小时"), ("day", "近 24 小时")):
+                    amount, note = window_text(row, key)
+                    block += f"\n{period}：{amount}" + (f"（{note}）" if note else "")
+                if status == "pending":
+                    block += f"\n预计完成：{eta_text(row)}"
+                    if row.get("stalled"):
+                        block += "\n⚠ 连续 1 小时无增长，请检查 RSS 和做种状态"
                 if row.get("warning"):
                     block += "\n" + row["warning"]
             if row.get("vertex"):
