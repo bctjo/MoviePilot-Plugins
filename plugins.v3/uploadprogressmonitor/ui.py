@@ -1,4 +1,6 @@
 """复用宿主 Vuetify JSON 表单，无独立前端依赖或额外 API。"""
+import json
+
 from .core import MAX_TASKS, TASK_UNITS, format_bytes
 
 
@@ -17,7 +19,49 @@ def col(component, width=6, small=12):
     return node("VCol", props={"cols": small, "md": width}, content=[component])
 
 
-def config_form(sites, error=None):
+def vertex_fields(prefix, options):
+    """一条通用链接，可为选中的单条任务覆盖。留空的链接不提交。"""
+    ids = prefix + "vertex_ids"
+    feeds = json.dumps({item["value"]: item.get("feed") for item in options})
+    items = [{"title": f"{item['title']} · {item['value']} · {'启用' if item['enabled'] else '停用'}",
+              "value": item["value"]} for item in options]
+    selection = col(node("VSelect", props={"model": ids, "items": items, "multiple": True,
+                    "onUpdate:modelValue": f"""values => {{
+                        const selected = values || [];
+                        const feeds = {feeds};
+                        const previous = model.{prefix}vertex_feeds || {{}};
+                        model.{prefix}vertex_feeds = Object.fromEntries(selected.map(id => [id, previous[id] || feeds[id]]));
+                        model.{ids} = selected;
+                        if (!selected.length) model.{prefix}rss_url = '';
+                        const start = '{prefix}rss_override_';
+                        for (const key of Object.keys(model)) {{
+                            if (key.startsWith(start) && !selected.includes(key.slice(start.length))) model[key] = '';
+                        }}
+                    }}""",
+                    "chips": True, "closable-chips": True, "clearable": True,
+                    "label": "达标后停用的 Vertex RSS 任务", "no-data-text": "请先保存 Vertex 连接并重新打开配置"}), 12)
+    selection["props"]["show"] = "{{ !!vertex_url || !!" + ids + "?.length }}"
+    fields = [selection]
+    if options:
+        def link_field(key, title, show, hint=None):
+            props = {"model": key, "label": title, "type": "password", "autocomplete": "new-password",
+                     "placeholder": "粘贴完整 RSS 链接", "density": "compact"}
+            if hint:
+                props.update({"hint": hint, "persistent-hint": True})
+            field = col(node("VTextField", props=props), 12)
+            field["props"]["show"] = "{{ " + show + " }}"
+            fields.append(field)
+
+        link_field(prefix + "rss_url", "统一替换并启用（可选）", f"{ids}?.length",
+                   "保存后用此链接替换所选任务的全部订阅地址并启用。留空仅绑定，单独填写的链接优先。")
+        for item in options:
+            task_id = item["value"]
+            link_field(prefix + "rss_override_" + task_id, f"单独替换 · {item['title']} · {task_id}",
+                       f"{ids}?.includes('{task_id}') && ({ids}.length > 1 || model['{prefix}rss_override_{task_id}'])")
+    return fields
+
+
+def config_form(sites, error=None, options=()):
     """所有任务单独绑定站点；增删事件只改变当前表单模型。"""
     switches = [col(node("VSwitch", props={"model": key, "label": title, "color": "primary", "hide-details": True}), 4)
                 for key, title in (("enabled", "启用插件"), ("notify", "每轮发送通知"), ("onlyonce", "立即检查一次"))]
@@ -28,13 +72,15 @@ def config_form(sites, error=None):
             col(node("VTextField", props={"model": prefix + "label", "label": "客户备注", "placeholder": "可选", "maxlength": 80}), 4),
             col(node("VTextField", props={"model": prefix + "uid", "label": "UID", "required": True, "inputmode": "numeric"}), 4),
             col(node("VSelect", props={"model": prefix + "site_id", "label": "绑定站点", "required": True, "items": sites, "clearable": True}), 4),
-            col(node("VTextField", props={"model": prefix + "initial", "label": "初始上传量", "required": True, "type": "number", "min": 0, "step": "any"}), 4, 8),
+            col(node("VTextField", props={"model": prefix + "initial", "label": "初始上传量", "placeholder": "留空自动读取", "type": "number", "min": 0, "step": "any"}), 4, 8),
             col(node("VSelect", props={"model": prefix + "initial_unit", "label": "单位", "items": list(TASK_UNITS)}), 2, 4),
             col(node("VTextField", props={"model": prefix + "total", "label": "任务总量", "required": True, "type": "number", "min": 0, "step": "any"}), 4, 8),
             col(node("VSelect", props={"model": prefix + "total_unit", "label": "单位", "items": list(TASK_UNITS)}), 2, 4),
+            *vertex_fields(prefix, options),
             col(node("VSwitch", props={"model": prefix + "enabled", "label": "监控此任务", "color": "primary", "hide-details": True}), 6),
             col(node("VBtn", "移除此任务", {"color": "error", "variant": "text", "onClick":
-                f"() => {{ model.{prefix}visible = false; model.{prefix}uid = ''; model.{prefix}site_id = ''; model.{prefix}initial = ''; model.{prefix}total = ''; model.{prefix}label = ''; model.{prefix}initial_unit = 'TB'; model.{prefix}total_unit = 'TB'; model.{prefix}enabled = true; }}"}), 6),
+                f"() => {{ model.{prefix}visible = false; model.{prefix}uid = ''; model.{prefix}site_id = ''; model.{prefix}initial = ''; model.{prefix}total = ''; model.{prefix}label = ''; model.{prefix}initial_unit = 'TB'; model.{prefix}total_unit = 'TB'; model.{prefix}enabled = true; "
+                f"model.{prefix}vertex_ids = []; model.{prefix}vertex_feeds = {{}}; for (const key of Object.keys(model)) if (key.startsWith('{prefix}rss_')) model[key] = ''; }}"}), 6),
         ]
         title = node("VExpansionPanelTitle", content=[node("div", props={"class": "d-flex align-center ga-3"}, content=[
             node("span", f"任务 {index}"), node("VChip", props={"size": "small", "variant": "tonal", "color": "primary"},
@@ -47,7 +93,26 @@ def config_form(sites, error=None):
         node("VRow", content=switches),
         node("VRow", content=[col(node("VCronField", props={"model": "cron", "label": "检查周期（北京时间）",
              "hint": "默认每小时整点", "persistent-hint": True}), 12)]),
-        node("div", "目标上传量 = 初始上传量 + 任务总量", {"class": "text-caption text-medium-emphasis my-3"}),
+        node("VExpansionPanels", props={"variant": "accordion", "class": "mt-3"}, content=[
+            node("VExpansionPanel", content=[
+                node("VExpansionPanelTitle", "Vertex 连接（可选）" + (f" · {len(options)} 条 RSS" if options else "")),
+                node("VExpansionPanelText", content=[
+                    node("VRow", content=[
+                        col(node("VTextField", props={"model": "vertex_url", "label": "Vertex 服务地址",
+                                 "disabled": "{{ Object.keys(model).some(k => k.endsWith('_vertex_ids') && model[k]?.length) }}",
+                                 "placeholder": "https://vertex.example.com", "hint": "建议使用 HTTPS 或可信内网。更换地址前先取消全部 RSS 勾选。",
+                                 "persistent-hint": True}), 12),
+                        col(node("VTextField", props={"model": "vertex_username", "label": "用户名", "autocomplete": "off"})),
+                        col(node("VTextField", props={"model": "vertex_password", "label": "密码", "type": "password", "autocomplete": "new-password"})),
+                        col(node("VTextField", props={"model": "vertex_cookie", "label": "会话 Cookie（可选，优先使用）",
+                                 "type": "password", "autocomplete": "new-password", "placeholder": "connect.sid=…"}), 12),
+                    ]),
+                    node("div", "首次连接请先保存并重新打开配置，再到各监控任务中勾选 RSS。启用两步验证时请使用 Cookie。",
+                         {"class": "text-caption text-medium-emphasis"}),
+                ]),
+            ]),
+        ]),
+        node("div", "初始量留空时，保存后自动查询并固定起点。目标上传量 = 初始上传量 + 任务总量。", {"class": "text-caption text-medium-emphasis my-3"}),
         node("VExpansionPanels", props={"model": "open_panels", "multiple": True, "variant": "accordion", "class": "mb-4"}, content=panels),
         node("VBtn", "添加监控任务", {"color": "primary", "variant": "tonal", "onClick": add_task,
              "disabled": "{{ Array.from({length: " + str(MAX_TASKS) + "}, (_, i) => model['task_' + (i + 1) + '_visible']).every(Boolean) }}"}),
@@ -62,7 +127,7 @@ def config_form(sites, error=None):
     return [node("VForm", props={"class": "pa-2"}, content=content)]
 
 
-def details_page(result, error=None):
+def details_page(result, error=None, options=(), tasks=()):
     """按待完成、已完成和查询失败分组展示，陈旧结果明确标注。"""
     rows = result.get("rows", [])
     status, color = {"running": ("检查中", "primary"), "completed": ("本轮已检查", "success"),
@@ -92,6 +157,26 @@ def details_page(result, error=None):
     elif not result:
         content.append(node("VAlert", props={"type": "info", "variant": "tonal", "class": "mb-4",
                                             "text": "在配置页添加用户、绑定站点并填写初始上传量和任务总量；保存后可立即检查。"}))
+    if options:
+        owners = {i: task["label"] or f"UID {task['uid']}" for task in tasks for i in task["vertex_ids"]}
+        rss_rows = [
+            node("tr", content=[
+                node("td", item["title"]), node("td", item["value"]),
+                node("td", content=[node("VChip", {True: "启用", False: "停用", None: "缺失"}[item["enabled"]],
+                     {"size": "small", "color": "success" if item["enabled"] else "secondary"})]),
+                node("td", owners.get(item["value"], "—")),
+                node("td", item.get("note", ""), {"class": "text-warning"}),
+            ]) for item in options
+        ]
+        statuses = [i["enabled"] for i in options if i["enabled"] is not None]
+        content.append(node("div", props={"class": "mb-5"}, content=[
+            node("div", f"Vertex RSS · {sum(statuses)}/{len(statuses)} 启用",
+                 {"class": "text-subtitle-1 font-weight-bold mb-2"}),
+            node("VTable", props={"density": "compact", "hover": True}, content=[
+                node("thead", content=[node("tr", content=[node("th", title) for title in ("任务别名", "ID", "当前状态", "关联监控", "提示")])]),
+                node("tbody", content=rss_rows),
+            ]),
+        ]))
     for key, title, section_color in (("pending", "待完成", "warning"), ("completed", "已完成", "success"), ("error", "查询失败", "error")):
         matching = [row for row in rows if row["status"] == key]
         if not matching:
@@ -114,6 +199,9 @@ def details_page(result, error=None):
                                       {"class": "text-caption text-medium-emphasis mt-1"})]
                 if row.get("warning"):
                     current.append(node("div", row["warning"], {"class": "text-caption text-warning"}))
+            for message in row.get("vertex", []):
+                progress_cell.append(node("div", "Vertex · " + message,
+                                     {"class": "text-caption " + ("text-error" if "失败" in message else "text-medium-emphasis")}))
             delta = row.get("delta_bytes")
             cells = [node("td", props={"class": "py-3"}, content=account), node("td", row["site_name"]),
                      node("td", content=current), node("td", format_bytes(row["target_bytes"])),

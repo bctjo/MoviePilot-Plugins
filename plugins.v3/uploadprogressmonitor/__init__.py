@@ -4,7 +4,7 @@ from datetime import datetime, timezone
 from email.utils import parsedate_to_datetime
 from math import ceil
 import re
-from threading import Event, Lock
+from threading import Event, Lock, RLock
 from time import monotonic
 from urllib.parse import urljoin, urlparse
 
@@ -17,11 +17,14 @@ from app.sdk.plugin import _PluginBase
 from app.db.oper.site import SiteOper
 from app.schemas.types import MessageType
 
-from .core import (TZ, DataError, label, notification_texts, parse_mteam_profile,
+from .core import (TZ, DataError, initial_tb, label, notification_texts, parse_mteam_profile,
                    parse_nexus_profile, parse_tasks, progress, task_defaults)
 from .ui import config_form, details_page
+from .vertex import Vertex, prepare_changes
 
-DEFAULTS = {"enabled": False, "notify": True, "onlyonce": False, "cron": "0 * * * *", **task_defaults()}
+DEFAULTS = {"enabled": False, "notify": True, "onlyonce": False, "cron": "0 * * * *",
+            "vertex_url": "", "vertex_username": "", "vertex_password": "", "vertex_cookie": "",
+            **task_defaults()}
 REQUEST_INTERVAL = 2
 RETRY_DELAYS = (5, 10)
 RETRYABLE_HTTP = {408, 429, 500, 502, 503, 504}
@@ -64,9 +67,9 @@ def adapter_for(site):
 class UploadProgressMonitor(_PluginBase):
     """填写初始上传量及任务总量，按本次任务计算进度。"""
     plugin_name = "上传量进度监控"
-    plugin_desc = "监控用户上传量，定时推送任务进度。"
+    plugin_desc = "监控上传量，管理 Vertex RSS，达标后自动停用关联任务。"
     plugin_icon = "https://raw.githubusercontent.com/bctjo/MoviePilot-Plugins/main/plugins.v3/uploadprogressmonitor/icon.png"
-    plugin_version = "0.1.8"
+    plugin_version = "0.2.0"
     plugin_author = "bctjo"
     author_url = "https://github.com/bctjo"
     plugin_config_prefix = "uploadprogressmonitor_"
@@ -77,41 +80,56 @@ class UploadProgressMonitor(_PluginBase):
         super().__init__()
         self._lock, self._stop = Lock(), Event()
         self._config, self._tasks = deepcopy(DEFAULTS), []
+        self._config_lock, self._changes = RLock(), {}
         self._config_error = self._notice = None
 
     def init_plugin(self, config=None):
         """重配不打断已启动的一轮；停用或重载会通知当前任务停止。"""
-        supplied = config or {}
-        current = {key: supplied.get(key, deepcopy(value)) for key, value in DEFAULTS.items()}
+        with self._config_lock:
+            self._configure(config or {})
+
+    def _configure(self, supplied):
+        current = {key: deepcopy(supplied.get(key, value)) for key, value in DEFAULTS.items()}
         self._config_error = self._notice = None
+        changes = {}
+        submitted = any("_rss_" in key and value for key, value in supplied.items())
         try:
             CronTrigger.from_crontab(current["cron"], timezone=TZ)
             tasks = parse_tasks(current)
+            if submitted and not current["enabled"]:
+                raise DataError("请启用插件后重新提交 RSS 链接")
+            changes = prepare_changes(current, supplied, tasks)
+            if submitted and not changes:
+                raise DataError("请启用对应的监控任务并勾选 RSS 后重新提交链接")
             if current["enabled"] and not tasks:
                 raise DataError("请至少添加一个完整且启用的监控任务")
         except DataError as error:
             tasks, self._config_error = [], str(error)
         except (ValueError, TypeError):
             tasks, self._config_error = [], "检查周期无效，请填写五位 cron 表达式"
-        self._config, self._tasks = current, tasks
+        once = current["onlyonce"]
+        current["onlyonce"] = False
+        if once or submitted:
+            # 立即移除一次性链接，防止插件重载、定时检查重复提交。
+            if self.update_config(deepcopy(current)) is False:
+                changes = {}
+                self._config_error = "一次性配置清理失败，未执行，请重新保存"
+        self._config, self._tasks, self._changes = current, tasks, changes
         if not self.get_state():
             self._stop.set()
         elif self._stop.is_set():
             self._stop = Event()
         self._clear_once_job()
-        if current["onlyonce"]:
-            self._config["onlyonce"] = False
-            self.update_config(deepcopy(self._config))
-            if self.get_state():
-                try:
-                    added = scheduler_sdk.add_plugin_once_job(self.__class__.__name__, "check_once", self.run_check,
-                                                              "上传量立即检查", delay_seconds=3)
-                except Exception as error:
-                    added = False
-                    logger.warning(f"上传量进度监控：一次性任务调度异常（{type(error).__name__}）")
-                if not added:
-                    self._notice = "立即检查未能加入宿主调度器，请稍后重试"
-                    logger.warning("上传量进度监控：" + self._notice)
+        if self.get_state() and (once or changes or any(t["initial_bytes"] is None for t in tasks)):
+            try:
+                added = scheduler_sdk.add_plugin_once_job(self.__class__.__name__, "check_once", self.run_check,
+                                                          "上传量立即检查", delay_seconds=3)
+            except Exception as error:
+                added = False
+                logger.warning(f"上传量进度监控：一次性任务调度异常（{type(error).__name__}）")
+            if not added:
+                self._notice = "立即检查未能加入宿主调度器，请稍后重试"
+                logger.warning("上传量进度监控：" + self._notice)
         logger.info(f"上传量进度监控：配置已保存，启用={self.get_state()}，任务={len(tasks)}，推送={bool(current['notify'])}")
         if self._config_error:
             logger.warning("上传量进度监控：" + self._config_error)
@@ -249,13 +267,14 @@ class UploadProgressMonitor(_PluginBase):
         if not self.get_state() or not self._lock.acquire(blocking=False):
             logger.info("上传量进度监控：未启用、配置无效或已有任务运行，本次跳过")
             return
-        tasks, config, stop = deepcopy(self._tasks), deepcopy(self._config), self._stop
+        with self._config_lock:
+            tasks, config, stop = deepcopy(self._tasks), self._config, self._stop
         started = monotonic()
         result = {"status": "running", "rows": [], "total": len(tasks), "error": None,
                   "notification": "尚未推送", "updated_at": self._now()}
         try:
             self._persist(result, "开始检查上传量")
-            self._scan(result, tasks, stop)
+            self._scan(result, tasks, stop, config)
             if not stop.is_set() and config["notify"]:
                 messages = notification_texts(result)
                 for index, message in enumerate(messages, 1):
@@ -280,7 +299,62 @@ class UploadProgressMonitor(_PluginBase):
             finally:
                 self._lock.release()
 
-    def _scan(self, result, tasks, stop):
+    def _capture_initial(self, task, uploaded, config, stop):
+        """在启用 RSS 之前持久化起点，后续沿用手填任务相同的计算和展示逻辑。"""
+        with self._config_lock:
+            if stop.is_set() or config is not self._config:
+                raise DataError("配置已更改，本次未记录起点")
+            prefix = f"task_{task['slot']}_"
+            saved = dict(config, **{prefix + "initial": initial_tb(uploaded), prefix + "initial_unit": "TB"})
+            tasks = parse_tasks(saved)
+            if self.update_config(deepcopy(saved)) is False:
+                raise DataError("初始上传量保存失败，未启用 RSS")
+            config.update(saved)
+            self._tasks = tasks
+            task.update(next(item for item in tasks if item["key"] == task["key"]))
+
+    def _sync_vertex(self, row, state, config, stop):
+        """仅对本轮成功查询的用户执行联动，单条失败不影响上传量及其它任务。"""
+        def cancelled():
+            return stop.is_set() or config is not self._config
+
+        if not row["vertex_ids"] or cancelled():
+            return
+        changes = self._changes
+        feeds = config[f"task_{row['slot']}_vertex_feeds"]
+        completed = row["status"] == "completed"
+        done = state.setdefault("vertex_done", [])
+        row["vertex"] = []
+        pending = []
+        for task_id in row["vertex_ids"]:
+            if completed and task_id in done and task_id not in changes:
+                row["vertex"].append(f"{task_id} 已处理")
+            elif completed or task_id in changes:
+                pending.append(task_id)
+        if not pending:
+            return
+        try:
+            with Vertex(config) as vertex:
+                for task_id in pending:
+                    if cancelled():
+                        return
+                    try:
+                        # 上次写入可能已成功、但确认请求超时。达标后只允许核对链接并停用。
+                        url = None if completed else changes.get(task_id)
+                        action = vertex.change(task_id, url, feeds.get(task_id), cancelled)
+                        changes.pop(task_id, None)
+                        if completed:
+                            done.append(task_id)
+                        row["vertex"].append(f"{task_id} {action}")
+                    except DataError as error:
+                        row["vertex"].append(f"{task_id} 失败：{error}")
+        except DataError as error:
+            row["vertex"].append(f"联动失败：{error}")
+        except Exception:
+            row["vertex"].append("联动失败，请检查 Vertex 连接和任务配置")
+        logger.info("上传量进度监控：Vertex " + "，".join(row["vertex"]))
+
+    def _scan(self, result, tasks, stop, config):
         """按任务绑定的站点逐人查询，一个用户失败不阻断其它用户。"""
         sites = {str(site.id): site for site in SiteOper().list_order_by_pri()}
         previous = self.get_data("last_success") or {}
@@ -301,6 +375,9 @@ class UploadProgressMonitor(_PluginBase):
                 if site is None:
                     raise DataError("绑定站点不存在，请在任务配置中重新选择")
                 sample = self._read_user_with_retry(site, task["uid"], stop)
+                if task["initial_bytes"] is None:
+                    self._capture_initial(task, sample["uploaded_bytes"], config, stop)
+                    row.update(task)
                 row.update(sample, checked_at=self._now())
                 row.update(progress(sample, task["initial_bytes"], task["total_bytes"], task["target_bytes"]))
                 if old.get("uploaded_bytes") is not None:
@@ -311,7 +388,11 @@ class UploadProgressMonitor(_PluginBase):
                 row["completed_at"] = ((old.get("completed_at") if same_goal else None)
                                        or self._now()) if row["status"] == "completed" else None
                 states[task["key"]] = {key: row.get(key) for key in ("username", "uploaded_bytes", "initial_bytes", "total_bytes", "completed_at")}
-                states[task["key"]]["checked_at"] = row["checked_at"]
+                state = states[task["key"]]
+                state["checked_at"] = row["checked_at"]
+                if same_goal and row["status"] == "completed":
+                    state["vertex_done"] = [i for i in old.get("vertex_done", []) if i in task["vertex_ids"]]
+                self._sync_vertex(row, state, config, stop)
             except _CheckStopped:
                 return
             except DataError as error:
@@ -327,13 +408,38 @@ class UploadProgressMonitor(_PluginBase):
             state_label = {"pending": "待完成", "completed": "已完成", "error": "查询失败"}[row["status"]]
             self._persist(result, f"已检查 {index}/{len(tasks)}：{row['site_name']}，UID {task['uid']}，{state_label}")
 
+    def _vertex_options(self):
+        if not self._config.get("vertex_url"):
+            return [], None
+        try:
+            with Vertex(self._config) as vertex:
+                return vertex.options(), None
+        except DataError as error:
+            return [], str(error)
+        except Exception:
+            return [], "无法读取 Vertex RSS 任务，请检查连接配置"
+
     def get_form(self):
         sites = []
         for site in SiteOper().list_order_by_pri():
             host = (urlparse(str(site.url)).hostname or "").lower()
             kind = "馒头 API" if adapter_for(site) == "mteam" else "Audiences" if host == "audiences.me" or host.endswith(".audiences.me") else "通用 NexusPHP"
             sites.append({"title": f"{label(site.name)} · {kind}", "value": str(site.id)})
-        return config_form(sites, self._config_error or self._notice), deepcopy(DEFAULTS)
+        options, warning = self._vertex_options()
+        return config_form(sites, self._config_error or self._notice or warning, options), deepcopy(DEFAULTS)
 
     def get_page(self):
-        return details_page(self.get_data("last_result") or {}, self._config_error or self._notice)
+        options, warning = self._vertex_options()
+        if self._config.get("vertex_url") and not warning:
+            live = {item["value"]: item for item in options}
+            for task in self._tasks:
+                feeds = self._config[f"task_{task['slot']}_vertex_feeds"]
+                for task_id in task["vertex_ids"]:
+                    if task_id not in live:
+                        options.append({"value": task_id, "title": "任务不存在", "enabled": None, "note": "请重新绑定"})
+                    elif task_id in self._changes:
+                        live[task_id]["note"] = "等待替换"
+                    elif feeds.get(task_id) and feeds[task_id] != live[task_id]["feed"]:
+                        live[task_id]["note"] = "链接不符，请核对"
+        return details_page(self.get_data("last_result") or {}, self._config_error or self._notice or warning,
+                            options, self._tasks)

@@ -93,8 +93,8 @@ def test_initial_upload_and_task_total_add_to_target_with_independent_units():
     assert task["target_bytes"] == 7 * TB
 
 
-@pytest.mark.parametrize("initial", [None, "", "  ", "-1", "NaN", "Infinity", "abc", True])
-def test_initial_upload_is_required_and_nonnegative(initial):
+@pytest.mark.parametrize("initial", ["-1", "NaN", "Infinity", "abc", True])
+def test_manual_initial_upload_must_be_nonnegative(initial):
     with pytest.raises(DataError, match="任务 1：初始上传量"):
         parse_tasks(config_task(initial=initial))
 
@@ -308,3 +308,10 @@ def test_grouped_notifications_keep_every_task_across_batches():
         assert "\n\n".join(pages).count(f"客户-{uid:03}（") == 1
     assert all(len(page) <= 1100 for page in pages)
     assert "【待完成】" in pages[0] and "【已完成】" in "".join(pages) and "【查询失败】" in "".join(pages)
+
+
+@pytest.mark.parametrize("blank", [None, "", "  "])
+def test_blank_initial_waits_for_capture_and_never_means_zero(blank):
+    task = parse_tasks(config_task(initial=blank))[0]
+    assert task["initial_bytes"] is None and task["target_bytes"] is None
+    assert task["total_bytes"] == 5 * TB

@@ -2,7 +2,7 @@
 from copy import deepcopy
 from datetime import datetime, timezone
 from decimal import Decimal, ROUND_CEILING
-from threading import Event, Lock
+from threading import Event, Lock, RLock
 from types import SimpleNamespace
 from unittest.mock import Mock
 
@@ -41,6 +41,7 @@ class NoWait:
 def plugin(monkeypatch):
     instance = object.__new__(UploadProgressMonitor)
     instance._lock, instance._stop = Lock(), Event()
+    instance._config_lock = RLock()
     instance._config, instance._tasks = deepcopy(DEFAULTS), []
     instance._config_error = instance._notice = None
     data = {}
@@ -484,3 +485,230 @@ def test_config_and_details_keep_credentials_out_and_usernames_as_text(plugin):
     page = plugin.get_page()
     assert "<script>alert(1)</script>" in repr(page)
     assert "'html'" not in repr(page)
+
+
+VERTEX = {"vertex_url": "https://vertex.test/base/", "vertex_username": "test",
+          "vertex_password": "test-password"}
+FEED = "https://site.test/rss?passkey=private-rss"
+OTHER = "https://site.test/rss?passkey=private-other"
+
+
+@pytest.fixture
+def vertex(monkeypatch):
+    """模拟 Vertex 的全量覆盖接口和带私密字段的列表返回。"""
+    import app.plugins.uploadprogressmonitor.vertex as adapter
+
+    records = {name: {"id": name, "alias": f"任务-{name}", "enable": name != "a",
+                      "rssUrls": ["https://old.test/private-old"], "clientArr": ["d1"],
+                      "acceptRules": ["r1"], "cookie": "secret-cookie", "unknown": {"keep": True}}
+               for name in ("a", "b", "c")}
+    client = Mock()
+
+    def response(data=None):
+        return SimpleNamespace(status_code=200, json=lambda: {"success": True, "data": data})
+
+    def get(url, allow_redirects):
+        assert not allow_redirects and url == "https://vertex.test/base/api/rss/list"
+        return response(deepcopy(list(records.values())))
+
+    def post(url, json, allow_redirects):
+        assert not allow_redirects
+        if url.endswith("/user/login"):
+            assert json["username"] == "test" and json["password"] == "dfb450efddbb5387197c84460623675b"
+        else:
+            assert url == "https://vertex.test/base/api/rss/modify"
+            records[json["id"]] = deepcopy(json)
+        return response()
+
+    client.get_res.side_effect, client.post_res.side_effect = get, post
+    factory = Mock(return_value=client)
+    monkeypatch.setattr(adapter, "RequestUtils", factory)
+    return SimpleNamespace(records=records, client=client, factory=factory,
+                           writes=lambda: [c.kwargs["json"] for c in client.post_res.call_args_list
+                                           if c.args[0].endswith("/rss/modify")])
+
+
+def test_vertex_batch_capture_preserves_exact_bytes_and_stops_once(plugin, vertex):
+    original = deepcopy(vertex.records)
+    start = 2 ** 54 + 13
+    plugin.init_plugin(dict(DEFAULTS, enabled=True, **VERTEX, **task(
+        initial="", vertex_ids=["a", "b"], rss_url=FEED, rss_override_b=OTHER)))
+    module.scheduler_sdk.add_plugin_once_job.assert_called_once()
+    assert "private-rss" not in repr(plugin.update_config.call_args)
+    plugin._read_user = Mock(side_effect=[sample(start), sample(start + 5 * TB)] + [sample(start + 6 * TB)] * 2)
+    plugin.run_check()
+    saved = plugin.update_config.call_args.args[0]
+    assert module.parse_tasks(saved)[0]["initial_bytes"] == start
+    first = plugin.get_data("last_result")["rows"][0]
+    assert first["percent"] == 0 and first["target_bytes"] == start + 5 * TB
+    assert vertex.records["a"] == dict(original["a"], rssUrls=[FEED], enable=True)
+    assert vertex.records["b"] == dict(original["b"], rssUrls=[OTHER], enable=True)
+    assert vertex.records["c"] == original["c"]
+    assert "已替换并启用" in plugin.post_message.call_args.kwargs["text"]
+    plugin.init_plugin(saved)
+    plugin.run_check()
+    assert vertex.records["a"]["enable"] is vertex.records["b"]["enable"] is False
+    assert vertex.records["c"] == original["c"]
+    assert len(vertex.writes()) == 4
+    vertex.records["b"]["enable"] = True
+    plugin.run_check()
+    plugin.run_check()
+    assert vertex.records["b"]["enable"] and len(vertex.writes()) == 4
+    assert vertex.factory.call_args.kwargs["verify"] and vertex.factory.call_args.kwargs["use_session"]
+    assert "已处理" in plugin.post_message.call_args.kwargs["text"]
+    for output in (saved, plugin.get_page(), plugin.get_form(), plugin.get_data("last_success"),
+                   plugin.get_data("last_result"), plugin.post_message.call_args_list):
+        assert not any(key in repr(output) for key in ("private-rss", "private-other", "private-old", "secret-cookie"))
+
+
+def test_vertex_status_and_cookie_without_login(plugin, vertex):
+    plugin.init_plugin(dict(DEFAULTS, enabled=True, **VERTEX, vertex_cookie="connect.sid=private-session",
+                            **task(vertex_ids=["a", "b"])))
+    form = repr(plugin.get_form())
+    assert "任务-a · a · 停用" in form and "任务-b · b · 启用" in form
+    assert "task_1_rss_override_a" in form and "task_1_vertex_ids" in form
+    assert "Vertex RSS · 2/3 启用" in repr(plugin.get_page())
+    assert "private-session" not in form and "test-password" not in form
+    assert vertex.factory.call_args.kwargs["cookies"] == "connect.sid=private-session"
+    vertex.client.post_res.assert_not_called()
+    plugin._read_user = Mock(return_value=sample(2 * TB))
+    plugin.run_check()
+    vertex.client.post_res.assert_not_called()
+
+
+def test_vertex_profile_failure_then_auto_capture_and_partial_override(plugin, vertex):
+    plugin.init_plugin(dict(DEFAULTS, enabled=True, **VERTEX, **task(
+        initial="", vertex_ids=["a", "b"], rss_override_a=FEED)))
+    plugin._read_user = Mock(side_effect=[DataError("资料不可用"), sample(7 * TB)])
+    plugin.run_check()
+    vertex.factory.assert_not_called()
+    assert plugin.get_data("last_result")["rows"][0]["target_bytes"] is None
+    plugin.run_check()
+    assert plugin.get_data("last_result")["rows"][0]["initial_bytes"] == 7 * TB
+    assert [i["id"] for i in vertex.writes()] == ["a"]
+
+
+def test_vertex_changed_feed_cannot_disable_reused_task(plugin, vertex):
+    plugin.init_plugin(dict(DEFAULTS, enabled=True, **VERTEX, **task(
+        vertex_ids=["a", "b"], rss_url=FEED)))
+    plugin._read_user = Mock(side_effect=[sample(), sample(5 * TB)])
+    plugin.run_check()
+    assert vertex.records["a"]["rssUrls"] == vertex.records["b"]["rssUrls"] == [FEED]
+    vertex.records["a"]["rssUrls"] = [OTHER]
+    plugin.run_check()
+    assert vertex.records["a"]["enable"] and not vertex.records["b"]["enable"]
+    assert "订阅链接已变更" in plugin.post_message.call_args.kwargs["text"]
+
+
+def test_vertex_partial_stop_and_missing_id_retry_independently(plugin, vertex):
+    plugin.init_plugin(dict(DEFAULTS, enabled=True, **VERTEX, **task(vertex_ids=["a", "b", "c"])))
+    b = vertex.records.pop("b")
+    plugin._read_user = Mock(return_value=sample(5 * TB))
+    plugin.run_check()
+    assert plugin.get_data("last_result")["rows"][0]["status"] == "completed"
+    assert "任务不存在" in repr(plugin.get_page())
+    assert [i["id"] for i in vertex.writes()] == ["c"]
+    vertex.records["b"] = b
+    plugin.run_check()
+    assert [i["id"] for i in vertex.writes()] == ["c", "b"]
+
+
+def test_vertex_configuration_conflict_or_bad_url_never_writes(plugin, vertex):
+    for extra in [task(2, uid="78", vertex_ids=["a"]), {"task_1_rss_url": "file:///private-rss"},
+                  {"task_1_vertex_ids": ["../other"]}]:
+        plugin.init_plugin({**DEFAULTS, **VERTEX, "enabled": True, **task(vertex_ids=["a"]), **extra})
+        assert not plugin.get_state()
+        assert "private-rss" not in plugin._config_error
+        plugin.run_check()
+    vertex.factory.assert_not_called()
+
+
+def test_vertex_unconfirmed_write_and_transport_errors_are_sanitized(plugin, vertex):
+    plugin.init_plugin(dict(DEFAULTS, enabled=True, **VERTEX, **task(vertex_ids=["b"])))
+    plugin._read_user = Mock(return_value=sample(5 * TB))
+    vertex.client.post_res.side_effect = None
+    vertex.client.post_res.return_value = SimpleNamespace(status_code=200, json=lambda: {"success": True})
+    plugin.run_check()
+    assert "写入后状态未确认" in plugin.post_message.call_args.kwargs["text"]
+    vertex.client.get_res.side_effect = OSError("private-rss")
+    plugin.run_check()
+    assert plugin.get_data("last_result")["rows"][0]["status"] == "completed"
+    assert "失败" in plugin.post_message.call_args.kwargs["text"]
+    assert "private-rss" not in repr(plugin.get_page()) + repr(plugin.post_message.call_args)
+
+
+def test_vertex_stop_before_writing_and_baseline_save_failure(plugin, vertex):
+    config = dict(DEFAULTS, enabled=True, **VERTEX, **task(initial="", vertex_ids=["a"], rss_url=FEED))
+    plugin.init_plugin(config)
+    plugin._read_user = Mock(return_value=sample())
+    plugin.update_config.return_value = False
+    plugin.run_check()
+    assert plugin.get_data("last_result")["rows"][0]["status"] == "error"
+    vertex.factory.assert_not_called()
+    plugin.update_config.return_value = True
+    read = vertex.client.get_res.side_effect
+    plugin._stop = Event()
+
+    def stop_and_read(*args, **kwargs):
+        plugin.stop_service()
+        return read(*args, **kwargs)
+
+    vertex.client.get_res.side_effect = stop_and_read
+    plugin.run_check()
+    assert not vertex.writes()
+
+
+def test_vertex_binding_without_replacement_checks_original_feed(plugin, vertex):
+    plugin.init_plugin(dict(DEFAULTS, **VERTEX))
+    original = next(i["feed"] for i in plugin._vertex_options()[0] if i["value"] == "b")
+    plugin.init_plugin(dict(DEFAULTS, enabled=True, **VERTEX, **task(
+        vertex_ids=["b"], vertex_feeds={"b": original})))
+    vertex.records["b"]["rssUrls"] = [OTHER]
+    plugin._read_user = Mock(return_value=sample(5 * TB))
+    plugin.run_check()
+    assert "链接不符" in repr(plugin.get_page())
+    assert not vertex.writes()
+
+
+def test_vertex_reconfigure_during_query_cancels_old_binding(plugin, vertex):
+    plugin.init_plugin(dict(DEFAULTS, enabled=True, **VERTEX, **task(vertex_ids=["b"])))
+
+    def reconfigure(*args):
+        plugin.init_plugin(dict(DEFAULTS, enabled=True, **VERTEX, **task(vertex_ids=["c"])))
+        return sample(5 * TB)
+
+    plugin._read_user = Mock(side_effect=reconfigure)
+    plugin.run_check()
+    vertex.factory.assert_not_called()
+    plugin._read_user = Mock(return_value=sample(5 * TB))
+    plugin.run_check()
+    assert [i["id"] for i in vertex.writes()] == ["c"]
+
+
+def test_vertex_no_start_on_completed_or_disabled_task(plugin, vertex):
+    plugin.init_plugin(dict(DEFAULTS, enabled=True, **VERTEX, **task(
+        vertex_ids=["a"], rss_url=FEED), **task(2, uid="78", enabled=False, vertex_ids=["c"])))
+    plugin._read_user = Mock(return_value=sample(5 * TB))
+    plugin.run_check()
+    assert not vertex.writes()
+    assert "未停用" in plugin.post_message.call_args.kwargs["text"]
+
+
+def test_vertex_timeout_after_write_still_allows_stop_on_completion(plugin, vertex):
+    plugin.init_plugin(dict(DEFAULTS, enabled=True, **VERTEX, **task(vertex_ids=["a"], rss_url=FEED)))
+    plugin._read_user = Mock(side_effect=[sample(), sample(5 * TB)])
+    post = vertex.client.post_res.side_effect
+
+    def lost_response(*args, **kwargs):
+        response = post(*args, **kwargs)
+        if args[0].endswith("/rss/modify"):
+            raise TimeoutError("private-rss")
+        return response
+
+    vertex.client.post_res.side_effect = lost_response
+    plugin.run_check()
+    assert vertex.records["a"]["enable"]
+    vertex.client.post_res.side_effect = post
+    plugin.run_check()
+    assert not vertex.records["a"]["enable"]
+    assert "已停用" in plugin.post_message.call_args.kwargs["text"]

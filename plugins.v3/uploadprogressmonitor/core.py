@@ -48,7 +48,8 @@ def task_defaults():
     result = {"open_panels": [1]}
     for index in range(1, MAX_TASKS + 1):
         for key, value in {"visible": index == 1, "enabled": True, "site_id": "", "uid": "",
-                           "initial": "", "initial_unit": "TB", "total": "", "total_unit": "TB", "label": ""}.items():
+                           "initial": "", "initial_unit": "TB", "total": "", "total_unit": "TB", "label": "",
+                           "vertex_ids": [], "vertex_feeds": {}}.items():
             result[f"task_{index}_{key}"] = value
     return result
 
@@ -65,8 +66,9 @@ def parse_tasks(config):
             continue
         try:
             uid, site_id = positive_id(uid), positive_id(site_id)
-            initial_value, total_value = initial, total
-            initial = amount_bytes(initial, get("initial_unit", "TB"), "初始上传量", allow_zero=True)
+            auto = initial is None or not str(initial).strip()
+            initial_value, total_value = 0 if auto else initial, total
+            initial = amount_bytes(initial_value, get("initial_unit", "TB"), "初始上传量", allow_zero=True)
             total = amount_bytes(total, get("total_unit", "TB"))
             # 先按原始输入相加再取整，避免两个小数分别取整后多出 1 字节。
             with localcontext() as context:
@@ -83,9 +85,17 @@ def parse_tasks(config):
             raise DataError(f"任务 {index}：同一站点和 UID 已存在，请合并重复任务")
         seen.add(key)
         tasks.append({"key": key, "slot": index, "uid": uid, "site_id": site_id,
-                      "target_bytes": goal, "total_bytes": total,
-                      "initial_bytes": initial, "label": label(get("label"))})
+                      "target_bytes": None if auto else goal, "total_bytes": total,
+                      "initial_bytes": None if auto else initial, "label": label(get("label")),
+                      "vertex_ids": get("vertex_ids") or []})
     return tasks
+
+
+def initial_tb(uploaded):
+    """用十进制字符串回填，避免大整数经过前端浮点数后丢失字节。"""
+    with localcontext() as context:
+        context.prec = 80
+        return format(Decimal(uploaded) / UNITS["TB"], "f")
 
 
 def format_bytes(value):
@@ -331,6 +341,8 @@ def notification_texts(result, limit=2800):
                     block += f"\n较上次：{'+' if row['delta_bytes'] >= 0 else ''}{format_bytes(row['delta_bytes'])}"
                 if row.get("warning"):
                     block += "\n" + row["warning"]
+            if row.get("vertex"):
+                block += "\nVertex：" + "，".join(row["vertex"])
             blocks.append(block)
     pages, current = [], header
     for block in blocks:
