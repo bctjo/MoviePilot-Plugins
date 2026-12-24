@@ -1,4 +1,4 @@
-"""按用户和站点监控累计上传量，每轮通过 MP 通知渠道汇总进度。"""
+"""按用户和站点监控累计上传量，按独立周期通过 MP 通知渠道汇总进度。"""
 from copy import deepcopy
 from datetime import datetime, timezone
 from email.utils import parsedate_to_datetime
@@ -22,7 +22,7 @@ from .core import (TZ, DataError, initial_tb, label, notification_texts, parse_m
 from .ui import config_form, details_page
 from .vertex import Vertex, prepare_changes
 
-DEFAULTS = {"enabled": False, "notify": True, "onlyonce": False, "cron": "0 * * * *",
+DEFAULTS = {"enabled": False, "notify": True, "onlyonce": False, "check_cron": "*/15 * * * *", "notify_cron": "0 * * * *",
             "vertex_url": "", "vertex_username": "", "vertex_password": "", "vertex_cookie": "",
             **task_defaults()}
 REQUEST_INTERVAL = 2
@@ -69,7 +69,7 @@ class UploadProgressMonitor(_PluginBase):
     plugin_name = "上传量进度监控"
     plugin_desc = "监控上传量，管理 Vertex RSS，达标后自动停用关联任务。"
     plugin_icon = "https://raw.githubusercontent.com/bctjo/MoviePilot-Plugins/main/plugins.v3/uploadprogressmonitor/icon.png"
-    plugin_version = "0.2.0"
+    plugin_version = "0.2.1"
     plugin_author = "bctjo"
     author_url = "https://github.com/bctjo"
     plugin_config_prefix = "uploadprogressmonitor_"
@@ -92,9 +92,16 @@ class UploadProgressMonitor(_PluginBase):
         current = {key: deepcopy(supplied.get(key, value)) for key, value in DEFAULTS.items()}
         self._config_error = self._notice = None
         changes = {}
-        submitted = any("_rss_" in key and value for key, value in supplied.items())
+        # 旧配置的 cron 同时控制检查和推送，保留之前的推送时间。
+        if "notify_cron" not in supplied and supplied.get("cron"):
+            current["notify_cron"] = supplied["cron"]
+        submitted = any(key.endswith("_rss_url") and value for key, value in supplied.items())
         try:
-            CronTrigger.from_crontab(current["cron"], timezone=TZ)
+            period = "检查"
+            CronTrigger.from_crontab(current["check_cron"], timezone=TZ)
+            if current["notify"]:
+                period = "推送"
+                CronTrigger.from_crontab(current["notify_cron"], timezone=TZ)
             tasks = parse_tasks(current)
             if submitted and not current["enabled"]:
                 raise DataError("请启用插件后重新提交 RSS 链接")
@@ -105,8 +112,8 @@ class UploadProgressMonitor(_PluginBase):
                 raise DataError("请至少添加一个完整且启用的监控任务")
         except DataError as error:
             tasks, self._config_error = [], str(error)
-        except (ValueError, TypeError):
-            tasks, self._config_error = [], "检查周期无效，请填写五位 cron 表达式"
+        except (ValueError, TypeError, AttributeError):
+            tasks, self._config_error = [], f"{period}周期无效，请填写五位 cron 表达式"
         once = current["onlyonce"]
         current["onlyonce"] = False
         if once or submitted:
@@ -145,12 +152,19 @@ class UploadProgressMonitor(_PluginBase):
         return []
 
     def get_service(self):
-        """默认每小时整点检查，调度器由宿主管理。"""
+        """检查与推送分开调度，同一分钟先启动检查。"""
         if not self.get_state():
             return []
-        return [{"id": "UploadProgressMonitor.Check", "name": self.plugin_name,
-                 "trigger": CronTrigger.from_crontab(self._config["cron"], timezone=TZ),
-                 "func": self.run_check, "kwargs": {}}]
+        services = [{"id": "UploadProgressMonitor.Check", "name": "上传量进度检查",
+                     "trigger": CronTrigger.from_crontab(self._config["check_cron"], timezone=TZ),
+                     "func": self.run_check, "kwargs": {}}]
+        if self._config["notify"]:
+            minute, hour, day, month, weekday = self._config["notify_cron"].split()
+            services.append({"id": "UploadProgressMonitor.Notify", "name": "上传量进度推送",
+                             "trigger": CronTrigger(minute=minute, hour=hour, day=day, month=month,
+                                                    day_of_week=weekday, second=1, timezone=TZ),
+                             "func": self.run_notify, "kwargs": {}})
+        return services
 
     def stop_service(self):
         self._stop.set()
@@ -263,7 +277,7 @@ class UploadProgressMonitor(_PluginBase):
                 return sample
 
     def run_check(self):
-        """每轮独立查询全部启用任务，完成任务也继续参与后续小时汇总。"""
+        """定时及立即检查只更新进度和 Vertex 状态。"""
         if not self.get_state() or not self._lock.acquire(blocking=False):
             logger.info("上传量进度监控：未启用、配置无效或已有任务运行，本次跳过")
             return
@@ -271,20 +285,10 @@ class UploadProgressMonitor(_PluginBase):
             tasks, config, stop = deepcopy(self._tasks), self._config, self._stop
         started = monotonic()
         result = {"status": "running", "rows": [], "total": len(tasks), "error": None,
-                  "notification": "尚未推送", "updated_at": self._now()}
+                  "updated_at": self._now()}
         try:
             self._persist(result, "开始检查上传量")
             self._scan(result, tasks, stop, config)
-            if not stop.is_set() and config["notify"]:
-                messages = notification_texts(result)
-                for index, message in enumerate(messages, 1):
-                    if stop.is_set():
-                        break
-                    self._persist(result, f"正在提交 MP 进度汇总 {index}/{len(messages)}")
-                    self.post_message(mtype=MessageType.SiteMessage, title="上传量进度监控", text=message)
-                    result["notification"] = f"已提交 {index}/{len(messages)} 批"
-            elif not config["notify"]:
-                result["notification"] = "预览模式：未推送"
         except DataError as error:
             result["error"] = str(error)
         except Exception as error:
@@ -298,6 +302,29 @@ class UploadProgressMonitor(_PluginBase):
                 self._persist(result, f"本轮结束，已检查 {len(result['rows'])}/{len(tasks)} 项，耗时 {result['elapsed_seconds']} 秒")
             finally:
                 self._lock.release()
+
+    def run_notify(self):
+        """遇到检查进行中，等完整结果写入后再读。推送本身不访问站点或 Vertex。"""
+        stop = self._stop
+        with self._lock:
+            if stop.is_set() or not self.get_state() or not self._config["notify"]:
+                return
+            result = self.get_data("last_result") or {}
+            rows = result.get("rows") or []
+            # 任务被移除、换人或修改目标后，等新一轮检查，避免发送旧账号数据。
+            if (result.get("status") != "completed" or not rows or len(rows) != len(self._tasks)
+                    or any(any(row.get(k) != v for k, v in task.items()) for row, task in zip(rows, self._tasks))):
+                logger.info("上传量进度监控：暂无与当前任务匹配的完整结果，跳过推送")
+                return
+        try:
+            messages = notification_texts(result)
+            for index, message in enumerate(messages, 1):
+                if stop.is_set() or not self._config["notify"]:
+                    return
+                self.post_message(mtype=MessageType.SiteMessage, title="上传量进度监控", text=message)
+                logger.info(f"上传量进度监控：已提交 MP 进度汇总 {index}/{len(messages)}")
+        except Exception as error:
+            logger.warning(f"上传量进度监控：推送失败（{type(error).__name__}）")
 
     def _capture_initial(self, task, uploaded, config, stop):
         """在启用 RSS 之前持久化起点，后续沿用手填任务相同的计算和展示逻辑。"""
@@ -426,7 +453,9 @@ class UploadProgressMonitor(_PluginBase):
             kind = "馒头 API" if adapter_for(site) == "mteam" else "Audiences" if host == "audiences.me" or host.endswith(".audiences.me") else "通用 NexusPHP"
             sites.append({"title": f"{label(site.name)} · {kind}", "value": str(site.id)})
         options, warning = self._vertex_options()
-        return config_form(sites, self._config_error or self._notice or warning, options), deepcopy(DEFAULTS)
+        defaults = deepcopy(DEFAULTS)
+        defaults["notify_cron"] = self._config["notify_cron"]
+        return config_form(sites, self._config_error or self._notice or warning, options), defaults
 
     def get_page(self):
         options, warning = self._vertex_options()

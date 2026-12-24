@@ -5,7 +5,7 @@
 | 插件 | 版本 | 用途 |
 | --- | --- | --- |
 | [馒头下级登录提醒](plugins.v3/mteaminvitereminder/README.md) | 0.1.5 | 检查馒头直接下级及手动添加的账号，通过 MP 渠道汇总提醒 |
-| [上传量进度监控](plugins.v3/uploadprogressmonitor/README.md) | 0.2.0 | 自动记录上传起点，定时推送进度，管理 Vertex RSS 并在达标后停用 |
+| [上传量进度监控](plugins.v3/uploadprogressmonitor/README.md) | 0.2.1 | 自动记录上传起点，定时推送进度，管理 Vertex RSS 并在达标后停用 |
 
 ## 安装
 
@@ -17,7 +17,7 @@ https://github.com/bctjo/MoviePilot-Plugins
 
 刷新插件市场，按名称搜索并安装插件。仅适配 V3，V1/V2 索引为空。插件复用 MP 站点管理中的认证资料。
 
-「上传量进度监控」可添加多项独立任务，每项选择站点，填写 UID 和任务总量，初始上传量留空时自动读取。可勾选已有 Vertex RSS 任务，统一或单独换链接并启用，达标后自动停用。例如初始 40 TB、任务 10 TB，目标自动为 50 TB，累计达到 44 TB 时进度为 40%。默认每小时整点检查，汇总待完成、已完成和查询失败的任务。支持馒头与 Audiences，其它 NexusPHP 站点可尝试通用模板；见[使用说明与验证范围](plugins.v3/uploadprogressmonitor/README.md)。
+「上传量进度监控」可添加多项独立任务，每项选择站点，填写 UID 和任务总量，初始上传量留空时自动读取。可勾选已有 Vertex RSS 任务，统一替换链接并启用，达标后自动停用。例如初始 40 TB、任务 10 TB，目标自动为 50 TB，累计达到 44 TB 时进度为 40%。默认每 15 分钟检查，每小时整点推送汇总。两个周期可分别设置。支持馒头与 Audiences，其它 NexusPHP 站点可尝试通用模板；见[使用说明与验证范围](plugins.v3/uploadprogressmonitor/README.md)。
 
 下面为「馒头下级登录提醒」的使用说明。
 

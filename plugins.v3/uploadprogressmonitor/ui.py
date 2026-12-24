@@ -20,7 +20,7 @@ def col(component, width=6, small=12):
 
 
 def vertex_fields(prefix, options):
-    """一条通用链接，可为选中的单条任务覆盖。留空的链接不提交。"""
+    """每个监控任务使用一个链接，统一应用到勾选的 RSS。"""
     ids = prefix + "vertex_ids"
     feeds = json.dumps({item["value"]: item.get("feed") for item in options})
     items = [{"title": f"{item['title']} · {item['value']} · {'启用' if item['enabled'] else '停用'}",
@@ -33,38 +33,27 @@ def vertex_fields(prefix, options):
                         model.{prefix}vertex_feeds = Object.fromEntries(selected.map(id => [id, previous[id] || feeds[id]]));
                         model.{ids} = selected;
                         if (!selected.length) model.{prefix}rss_url = '';
-                        const start = '{prefix}rss_override_';
-                        for (const key of Object.keys(model)) {{
-                            if (key.startsWith(start) && !selected.includes(key.slice(start.length))) model[key] = '';
-                        }}
                     }}""",
                     "chips": True, "closable-chips": True, "clearable": True,
                     "label": "达标后停用的 Vertex RSS 任务", "no-data-text": "请先保存 Vertex 连接并重新打开配置"}), 12)
     selection["props"]["show"] = "{{ !!vertex_url || !!" + ids + "?.length }}"
     fields = [selection]
     if options:
-        def link_field(key, title, show, hint=None):
-            props = {"model": key, "label": title, "type": "password", "autocomplete": "new-password",
-                     "placeholder": "粘贴完整 RSS 链接", "density": "compact"}
-            if hint:
-                props.update({"hint": hint, "persistent-hint": True})
-            field = col(node("VTextField", props=props), 12)
-            field["props"]["show"] = "{{ " + show + " }}"
-            fields.append(field)
-
-        link_field(prefix + "rss_url", "统一替换并启用（可选）", f"{ids}?.length",
-                   "保存后用此链接替换所选任务的全部订阅地址并启用。留空仅绑定，单独填写的链接优先。")
-        for item in options:
-            task_id = item["value"]
-            link_field(prefix + "rss_override_" + task_id, f"单独替换 · {item['title']} · {task_id}",
-                       f"{ids}?.includes('{task_id}') && ({ids}.length > 1 || model['{prefix}rss_override_{task_id}'])")
+        link = col(node("VTextField", props={
+            "model": prefix + "rss_url", "label": "统一替换并启用 RSS（可选）",
+            "type": "password", "autocomplete": "new-password", "placeholder": "粘贴完整 RSS 链接",
+            "hint": "保存后用此链接替换所有已选任务的订阅地址并启用。留空仅绑定。",
+            "persistent-hint": True,
+        }), 12)
+        link["props"]["show"] = "{{ " + ids + "?.length }}"
+        fields.append(link)
     return fields
 
 
 def config_form(sites, error=None, options=()):
     """所有任务单独绑定站点；增删事件只改变当前表单模型。"""
     switches = [col(node("VSwitch", props={"model": key, "label": title, "color": "primary", "hide-details": True}), 4)
-                for key, title in (("enabled", "启用插件"), ("notify", "每轮发送通知"), ("onlyonce", "立即检查一次"))]
+                for key, title in (("enabled", "启用插件"), ("notify", "定时推送进度"), ("onlyonce", "立即检查一次"))]
     panels = []
     for index in range(1, MAX_TASKS + 1):
         prefix = f"task_{index}_"
@@ -80,7 +69,7 @@ def config_form(sites, error=None, options=()):
             col(node("VSwitch", props={"model": prefix + "enabled", "label": "监控此任务", "color": "primary", "hide-details": True}), 6),
             col(node("VBtn", "移除此任务", {"color": "error", "variant": "text", "onClick":
                 f"() => {{ model.{prefix}visible = false; model.{prefix}uid = ''; model.{prefix}site_id = ''; model.{prefix}initial = ''; model.{prefix}total = ''; model.{prefix}label = ''; model.{prefix}initial_unit = 'TB'; model.{prefix}total_unit = 'TB'; model.{prefix}enabled = true; "
-                f"model.{prefix}vertex_ids = []; model.{prefix}vertex_feeds = {{}}; for (const key of Object.keys(model)) if (key.startsWith('{prefix}rss_')) model[key] = ''; }}"}), 6),
+                f"model.{prefix}vertex_ids = []; model.{prefix}vertex_feeds = {{}}; model.{prefix}rss_url = ''; }}"}), 6),
         ]
         title = node("VExpansionPanelTitle", content=[node("div", props={"class": "d-flex align-center ga-3"}, content=[
             node("span", f"任务 {index}"), node("VChip", props={"size": "small", "variant": "tonal", "color": "primary"},
@@ -91,8 +80,13 @@ def config_form(sites, error=None, options=()):
     add_task = "() => { for (let i = 1; i <= " + str(MAX_TASKS) + "; i++) { const key = 'task_' + i + '_'; if (!model[key + 'visible']) { model[key + 'visible'] = true; model.open_panels = [i]; break; } } }"
     content = [
         node("VRow", content=switches),
-        node("VRow", content=[col(node("VCronField", props={"model": "cron", "label": "检查周期（北京时间）",
-             "hint": "默认每小时整点", "persistent-hint": True}), 12)]),
+        node("VRow", content=[
+            col(node("VCronField", props={"model": "check_cron", "label": "检查周期（北京时间）",
+                     "hint": "默认每 15 分钟检查上传量并联动 Vertex", "persistent-hint": True})),
+            col(node("VCronField", props={"model": "notify_cron", "label": "推送周期（北京时间）",
+                     "hint": "默认每小时整点推送最新检查结果", "persistent-hint": True,
+                     "disabled": "{{ !notify }}"})),
+        ]),
         node("VExpansionPanels", props={"variant": "accordion", "class": "mt-3"}, content=[
             node("VExpansionPanel", content=[
                 node("VExpansionPanelTitle", "Vertex 连接（可选）" + (f" · {len(options)} 条 RSS" if options else "")),

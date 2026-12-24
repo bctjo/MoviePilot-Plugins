@@ -32,6 +32,15 @@ def valid_id(value):
     return isinstance(value, str) and bool(re.fullmatch(r"[a-zA-Z0-9_-]{1,64}", value))
 
 
+def alias_key(item):
+    """对应 Vertex 中文界面的别名升序。数字、汉字、拉丁字母分组，常用汉字按拼音排列。"""
+    def char_key(char):
+        if "\u4e00" <= char <= "\u9fff":
+            return 1, char.encode("gb2312", errors="replace")
+        return (2 if char.isalpha() else 0), char
+    return tuple(map(char_key, item["title"].casefold()))
+
+
 class Vertex:
     def __init__(self, config):
         self.base = http_url(config.get("vertex_url"), base=True)
@@ -90,9 +99,10 @@ class Vertex:
         return tasks
 
     def options(self):
-        return [{"value": task["id"], "title": label(task.get("alias")) or task["id"],
-                 "enabled": task["enable"], "feed": feed_key(task.get("rssUrls"))}
-                for task in self.tasks().values()]
+        options = [{"value": task["id"], "title": label(task.get("alias")) or task["id"],
+                    "enabled": task["enable"], "feed": feed_key(task.get("rssUrls"))}
+                   for task in self.tasks().values()]
+        return sorted(options, key=alias_key)
 
     def change(self, task_id, url, expected_feed, cancelled):
         """修改接口覆盖整条记录，每次写入前重新取值，写后重新核对。"""
@@ -127,7 +137,8 @@ def prepare_changes(config, submitted, tasks):
         if not isinstance(ids, list) or not all(valid_id(i) for i in ids):
             raise DataError(f"任务 {slot}：请重新选择 Vertex RSS 任务")
         prefix = f"task_{slot}_"
-        common = submitted.get(prefix + "rss_url")
+        common = str(submitted.get(prefix + "rss_url") or "").strip()
+        url = http_url(common) if common else None
         feeds = config[prefix + "vertex_feeds"] or {}
         if not isinstance(feeds, dict):
             raise DataError(f"任务 {slot}：请重新绑定 Vertex RSS 任务")
@@ -136,9 +147,7 @@ def prepare_changes(config, submitted, tasks):
             if task_id in owners:
                 raise DataError(f"任务 {slot} 和 {owners[task_id]} 绑定了同一条 RSS，请先解除旧绑定或暂停旧任务")
             owners[task_id] = slot
-            value = str(submitted.get(prefix + "rss_override_" + task_id) or "").strip() or common
-            if value and str(value).strip():
-                url = http_url(value)
+            if url:
                 changes[task_id] = url
                 config[prefix + "vertex_feeds"][task_id] = feed_key([url])
     return changes

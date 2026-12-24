@@ -60,9 +60,11 @@ def sample(uploaded=2 * TB, username="sample"):
     return {"username": username, "uploaded_bytes": uploaded}
 
 
-def test_default_schedule_is_hourly_and_once_uses_host_scheduler(plugin):
-    assert DEFAULTS["cron"] == "0 * * * *" and DEFAULTS["notify"]
-    assert str(plugin.get_service()[0]["trigger"]) == "cron[month='*', day='*', day_of_week='*', hour='*', minute='0']"
+def test_default_schedules_and_once_use_host_scheduler(plugin):
+    check, notify = plugin.get_service()
+    assert "minute='*/15'" in str(check["trigger"]) and check["func"] == plugin.run_check
+    assert "minute='0'" in str(notify["trigger"]) and notify["func"] == plugin.run_notify
+    assert check["id"] != notify["id"]
     plugin.init_plugin(dict(DEFAULTS, enabled=True, onlyonce=True, **task()))
     module.scheduler_sdk.add_plugin_once_job.assert_called_once()
     assert plugin.update_config.call_args.args[0]["onlyonce"] is False
@@ -79,12 +81,13 @@ def test_invalid_configuration_and_failed_once_scheduling_do_not_start_network(p
     assert plugin.get_state() and plugin._notice and "private" not in plugin._notice
 
 
-def test_all_statuses_are_sent_every_round_and_completed_tasks_keep_refreshing(plugin):
+def test_multiple_checks_do_not_notify_until_separate_push(plugin):
     plugin.init_plugin(dict(DEFAULTS, enabled=True, **task(), **task(2, uid="78")))
     plugin._read_user = Mock(side_effect=[sample(2 * TB), sample(5 * TB)] * 2)
     plugin.run_check()
     plugin.run_check()
-    assert plugin._read_user.call_count == 4 and plugin.post_message.call_count == 2
+    plugin.run_notify()
+    assert plugin._read_user.call_count == 4 and plugin.post_message.call_count == 1
     text = plugin.post_message.call_args.kwargs["text"]
     assert "【待完成】" in text and "【已完成】" in text
     assert "当前上传量：2.00 TB" in text and "目标上传量：5.00 TB" in text
@@ -102,6 +105,7 @@ def test_failed_user_is_separate_from_completed_and_other_users_continue(plugin)
     plugin.init_plugin(dict(DEFAULTS, enabled=True, **task(), **task(2, uid="78")))
     plugin._read_user = Mock(side_effect=[RuntimeError("private-cookie"), sample(6 * TB)])
     plugin.run_check()
+    plugin.run_notify()
     result = plugin.get_data("last_result")
     assert [row["status"] for row in result["rows"]] == ["error", "completed"]
     assert "private-cookie" not in repr(result)
@@ -113,6 +117,7 @@ def test_failed_refresh_shows_last_good_value_but_never_completed_status(plugin)
     plugin.run_check()
     plugin._read_user.side_effect = DataError("Cookie 失效")
     plugin.run_check()
+    plugin.run_notify()
     row = plugin.get_data("last_result")["rows"][0]
     assert row["status"] == "error" and row["last_uploaded_bytes"] == 6 * TB
     assert "【已完成】" not in plugin.post_message.call_args.kwargs["text"]
@@ -142,6 +147,7 @@ def test_task_volume_recomputes_progress_after_reconfigure_and_reaches_notificat
     plugin._read_user = Mock(return_value=sample(44 * TB))
     plugin.init_plugin(dict(DEFAULTS, enabled=True, **task(initial="40", total="10")))
     plugin.run_check()
+    plugin.run_notify()
     row = plugin.get_data("last_result")["rows"][0]
     assert row["initial_bytes"] == 40 * TB and row["percent"] == 40
     assert row["task_uploaded_bytes"] == 4 * TB
@@ -173,6 +179,7 @@ def test_changing_initial_and_total_resets_completion_even_with_same_target(plug
 def test_notification_submission_status_is_hidden(plugin):
     plugin._read_user = Mock(return_value=sample())
     plugin.run_check()
+    plugin.run_notify()
     assert plugin.post_message.call_count == 1
     assert "已提交" not in repr(plugin.get_page())
 
@@ -192,6 +199,7 @@ def test_nexus_displayed_upload_has_delta_after_second_success(plugin, monkeypat
     plugin.run_check()
     assert plugin.get_data("last_result")["rows"][0].get("delta_bytes") is None
     plugin.run_check()
+    plugin.run_notify()
     row = plugin.get_data("last_result")["rows"][0]
     expected = (int((Decimal(amount) * TB).to_integral_value(rounding=ROUND_CEILING))
                 - int((Decimal("5.010") * TB).to_integral_value(rounding=ROUND_CEILING)))
@@ -268,6 +276,7 @@ def test_nexus_visible_goal_completes_in_saved_result_and_notification(plugin, m
     monkeypatch.setattr(module, "RequestUtils", Mock(return_value=client))
     plugin.init_plugin(dict(DEFAULTS, enabled=True, **task(site_id="20", initial="0.3", total="5")))
     plugin.run_check()
+    plugin.run_notify()
     row = plugin.get_data("last_result")["rows"][0]
     assert row["status"] == "completed" and row["percent"] == 100
     assert row["remaining_bytes"] == 0 and row["completed_at"]
@@ -329,6 +338,7 @@ def test_retry_recovers_from_no_response_and_server_error_once_per_user(plugin, 
     plugin.init_plugin(dict(DEFAULTS, enabled=True, **task(site_id=site_id)))
     plugin._stop = stop = retry_stop()
     plugin.run_check()
+    plugin.run_notify()
     result = plugin.get_data("last_result")
     assert len(result["rows"]) == 1 and result["rows"][0]["status"] == "pending"
     assert result["rows"][0]["uploaded_bytes"] == 2 * TB
@@ -346,6 +356,7 @@ def test_exhausted_retries_keep_previous_success_and_continue_next_user(plugin, 
     plugin.save_data("last_success", {"20:77": previous})
     plugin._stop = stop = retry_stop()
     plugin.run_check()
+    plugin.run_notify()
     rows = plugin.get_data("last_result")["rows"]
     assert [row["status"] for row in rows] == ["error", "completed"]
     assert "已尝试 3 次" in rows[0]["error"] and rows[0]["last_uploaded_bytes"] == 2 * TB
@@ -409,6 +420,7 @@ def test_stop_during_retry_wait_aborts_round_without_restarting_request(plugin, 
             return self.is_set()
     plugin._stop = old_stop = StopOnWait()
     plugin.run_check()
+    plugin.run_notify()
     result = plugin.get_data("last_result")
     assert old_stop.is_set() and result["status"] == "stopped" and result["rows"] == []
     assert client.get_res.call_count == 1 and not plugin._lock.locked()
@@ -445,8 +457,9 @@ def test_reconfigure_keeps_current_round_snapshot(plugin):
         return sample(6 * TB)
     plugin._read_user = Mock(side_effect=reading)
     plugin.run_check()
+    plugin.run_notify()
     assert plugin.get_data("last_result")["rows"][0]["status"] == "completed"
-    plugin.post_message.assert_called_once()
+    plugin.post_message.assert_not_called()
 
 
 def test_stop_preserves_partial_progress_without_sending_incomplete_summary(plugin):
@@ -460,6 +473,7 @@ def test_stop_preserves_partial_progress_without_sending_incomplete_summary(plug
         return sample()
     plugin._read_user = Mock(side_effect=reading)
     plugin.run_check()
+    plugin.run_notify()
     result = plugin.get_data("last_result")
     assert result["status"] == "stopped" and len(result["rows"]) == 1
     plugin.post_message.assert_not_called()
@@ -478,7 +492,7 @@ def test_lock_blocks_overlapping_hourly_runs(plugin):
 def test_config_and_details_keep_credentials_out_and_usernames_as_text(plugin):
     form, defaults = plugin.get_form()
     assert "onClick" in repr(form) and "task_1_site_id" in repr(form)
-    assert defaults["cron"] == "0 * * * *"
+    assert defaults["check_cron"] == "*/15 * * * *" and defaults["notify_cron"] == "0 * * * *"
     assert "private-api-key" not in repr(form) and "private-cookie" not in repr(form)
     plugin._read_user = Mock(return_value=sample(username="<script>alert(1)</script>"))
     plugin.run_check()
@@ -532,17 +546,18 @@ def test_vertex_batch_capture_preserves_exact_bytes_and_stops_once(plugin, verte
     original = deepcopy(vertex.records)
     start = 2 ** 54 + 13
     plugin.init_plugin(dict(DEFAULTS, enabled=True, **VERTEX, **task(
-        initial="", vertex_ids=["a", "b"], rss_url=FEED, rss_override_b=OTHER)))
+        initial="", vertex_ids=["a", "b"], rss_url=FEED)))
     module.scheduler_sdk.add_plugin_once_job.assert_called_once()
     assert "private-rss" not in repr(plugin.update_config.call_args)
     plugin._read_user = Mock(side_effect=[sample(start), sample(start + 5 * TB)] + [sample(start + 6 * TB)] * 2)
     plugin.run_check()
+    plugin.run_notify()
     saved = plugin.update_config.call_args.args[0]
     assert module.parse_tasks(saved)[0]["initial_bytes"] == start
     first = plugin.get_data("last_result")["rows"][0]
     assert first["percent"] == 0 and first["target_bytes"] == start + 5 * TB
     assert vertex.records["a"] == dict(original["a"], rssUrls=[FEED], enable=True)
-    assert vertex.records["b"] == dict(original["b"], rssUrls=[OTHER], enable=True)
+    assert vertex.records["b"] == dict(original["b"], rssUrls=[FEED], enable=True)
     assert vertex.records["c"] == original["c"]
     assert "已替换并启用" in plugin.post_message.call_args.kwargs["text"]
     plugin.init_plugin(saved)
@@ -553,6 +568,7 @@ def test_vertex_batch_capture_preserves_exact_bytes_and_stops_once(plugin, verte
     vertex.records["b"]["enable"] = True
     plugin.run_check()
     plugin.run_check()
+    plugin.run_notify()
     assert vertex.records["b"]["enable"] and len(vertex.writes()) == 4
     assert vertex.factory.call_args.kwargs["verify"] and vertex.factory.call_args.kwargs["use_session"]
     assert "已处理" in plugin.post_message.call_args.kwargs["text"]
@@ -566,7 +582,8 @@ def test_vertex_status_and_cookie_without_login(plugin, vertex):
                             **task(vertex_ids=["a", "b"])))
     form = repr(plugin.get_form())
     assert "任务-a · a · 停用" in form and "任务-b · b · 启用" in form
-    assert "task_1_rss_override_a" in form and "task_1_vertex_ids" in form
+    assert "rss_override" not in form and "单独替换" not in form
+    assert "task_1_rss_url" in form and "task_1_vertex_ids" in form
     assert "Vertex RSS · 2/3 启用" in repr(plugin.get_page())
     assert "private-session" not in form and "test-password" not in form
     assert vertex.factory.call_args.kwargs["cookies"] == "connect.sid=private-session"
@@ -576,9 +593,9 @@ def test_vertex_status_and_cookie_without_login(plugin, vertex):
     vertex.client.post_res.assert_not_called()
 
 
-def test_vertex_profile_failure_then_auto_capture_and_partial_override(plugin, vertex):
+def test_vertex_profile_failure_then_auto_capture_and_single_selection(plugin, vertex):
     plugin.init_plugin(dict(DEFAULTS, enabled=True, **VERTEX, **task(
-        initial="", vertex_ids=["a", "b"], rss_override_a=FEED)))
+        initial="", vertex_ids=["a"], rss_url=FEED)))
     plugin._read_user = Mock(side_effect=[DataError("资料不可用"), sample(7 * TB)])
     plugin.run_check()
     vertex.factory.assert_not_called()
@@ -596,6 +613,7 @@ def test_vertex_changed_feed_cannot_disable_reused_task(plugin, vertex):
     assert vertex.records["a"]["rssUrls"] == vertex.records["b"]["rssUrls"] == [FEED]
     vertex.records["a"]["rssUrls"] = [OTHER]
     plugin.run_check()
+    plugin.run_notify()
     assert vertex.records["a"]["enable"] and not vertex.records["b"]["enable"]
     assert "订阅链接已变更" in plugin.post_message.call_args.kwargs["text"]
 
@@ -629,9 +647,11 @@ def test_vertex_unconfirmed_write_and_transport_errors_are_sanitized(plugin, ver
     vertex.client.post_res.side_effect = None
     vertex.client.post_res.return_value = SimpleNamespace(status_code=200, json=lambda: {"success": True})
     plugin.run_check()
+    plugin.run_notify()
     assert "写入后状态未确认" in plugin.post_message.call_args.kwargs["text"]
     vertex.client.get_res.side_effect = OSError("private-rss")
     plugin.run_check()
+    plugin.run_notify()
     assert plugin.get_data("last_result")["rows"][0]["status"] == "completed"
     assert "失败" in plugin.post_message.call_args.kwargs["text"]
     assert "private-rss" not in repr(plugin.get_page()) + repr(plugin.post_message.call_args)
@@ -690,6 +710,7 @@ def test_vertex_no_start_on_completed_or_disabled_task(plugin, vertex):
         vertex_ids=["a"], rss_url=FEED), **task(2, uid="78", enabled=False, vertex_ids=["c"])))
     plugin._read_user = Mock(return_value=sample(5 * TB))
     plugin.run_check()
+    plugin.run_notify()
     assert not vertex.writes()
     assert "未停用" in plugin.post_message.call_args.kwargs["text"]
 
@@ -710,5 +731,78 @@ def test_vertex_timeout_after_write_still_allows_stop_on_completion(plugin, vert
     assert vertex.records["a"]["enable"]
     vertex.client.post_res.side_effect = post
     plugin.run_check()
+    plugin.run_notify()
     assert not vertex.records["a"]["enable"]
+    assert "已停用" in plugin.post_message.call_args.kwargs["text"]
+
+
+def test_custom_and_legacy_periods_and_no_push_on_immediate_check(plugin):
+    plugin.init_plugin(dict(enabled=True, cron="5 */2 * * *", onlyonce=True, **task()))
+    check, notify = plugin.get_service()
+    assert "minute='*/15'" in str(check["trigger"])
+    assert "minute='5'" in str(notify["trigger"]) and "hour='*/2'" in str(notify["trigger"])
+    assert plugin.get_form()[1]["notify_cron"] == "5 */2 * * *"
+    plugin._read_user = Mock(return_value=sample())
+    module.scheduler_sdk.add_plugin_once_job.call_args.args[2]()
+    plugin.post_message.assert_not_called()
+    plugin.init_plugin(dict(enabled=True, check_cron="*/10 * * * *", notify_cron="30 8 * * *", **task()))
+    check, notify = plugin.get_service()
+    assert "minute='*/10'" in str(check["trigger"])
+    assert "minute='30'" in str(notify["trigger"]) and "hour='8'" in str(notify["trigger"])
+    notify["func"]()
+    assert plugin._read_user.call_count == plugin.post_message.call_count == 1
+
+
+def test_disabled_notifications_or_changed_tasks_skip_cached_results(plugin):
+    plugin.run_notify()
+    plugin._read_user = Mock(return_value=sample())
+    plugin.run_check()
+    plugin.init_plugin(dict(enabled=True, notify=False, notify_cron="", **task()))
+    assert len(plugin.get_service()) == 1
+    plugin.run_notify()
+    plugin.init_plugin(dict(enabled=True, **task(uid="98")))
+    plugin.run_notify()
+    plugin.post_message.assert_not_called()
+
+
+@pytest.mark.parametrize("key,title", [("notify_cron", "推送"), ("check_cron", "检查")])
+def test_invalid_period_identifies_field(plugin, key, title):
+    plugin.init_plugin({**DEFAULTS, "enabled": True, key: "broken", **task()})
+    assert not plugin.get_service() and title + "周期无效" in plugin._config_error
+
+
+def test_vertex_order_matches_chinese_alias_ascending_in_both_views(plugin, vertex):
+    aliases = ["0-观测", "0-Unit", "1-测试0-5G", "1-测试5-35G", "2-测试05-10G", "2-测试10-35G"]
+    vertex.records.clear()
+    for i, alias in enumerate(reversed(aliases)):
+        vertex.records[str(i)] = {"id": str(i), "alias": alias, "enable": True}
+    plugin.init_plugin(dict(DEFAULTS, **VERTEX))
+    assert [o["title"] for o in plugin._vertex_options()[0]] == aliases
+    for view in (repr(plugin.get_form()), repr(plugin.get_page())):
+        positions = [view.index(alias) for alias in aliases]
+        assert positions == sorted(positions)
+
+
+def test_push_waits_for_complete_check_and_does_not_repeat_vertex(plugin, vertex):
+    from concurrent.futures import ThreadPoolExecutor
+
+    entered, finish = Event(), Event()
+
+    def reading(*_):
+        entered.set()
+        assert finish.wait(3)
+        return sample(5 * TB)
+
+    plugin.init_plugin(dict(DEFAULTS, enabled=True, **VERTEX, **task(vertex_ids=["b"])))
+    plugin._read_user = Mock(side_effect=reading)
+    with ThreadPoolExecutor(2) as pool:
+        scan = pool.submit(plugin.run_check)
+        assert entered.wait(3)
+        notify = pool.submit(plugin.run_notify)
+        plugin.post_message.assert_not_called()
+        finish.set()
+        scan.result(timeout=3)
+        notify.result(timeout=3)
+    assert len(vertex.writes()) == 1 and not vertex.records["b"]["enable"]
+    assert plugin._read_user.call_count == plugin.post_message.call_count == 1
     assert "已停用" in plugin.post_message.call_args.kwargs["text"]
